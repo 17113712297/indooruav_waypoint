@@ -49,7 +49,8 @@ private:
         PAUSED,          // 暂停：发零速悬停，保留 current_index_ 与方向
         FINISHED,        // 已完成最后一个航点：发零速悬停
         RETURNING,       // 返航：反方向追踪航点（index 递减），目标是回到 index 0
-        RETURN_FINISHED, // 返航已到达第一个航点：发零速悬停，等待上层切 Land
+        RETURN_ALIGN,    // 返航已到 index 0：原地再旋转一个角度（默认 180°）做降落对准
+        RETURN_FINISHED, // 对准完成：发零速悬停，等待上层切 Land
     };
 
     // 每个航点的两阶段顺序流程（已进入 MOVE 后不会回退到 ROTATE）
@@ -122,6 +123,17 @@ private:
         // true ：反方向时把目标 yaw 旋转 180°，机头始终朝行进方向（推荐，避免倒着飞）
         // false：反方向时沿用航点记录时的机位 yaw（机头保持原朝向，尾部朝前）
         bool reverse_flip_yaw = true;
+
+        // 返航回到第一个停留点后、切 Land 之前的额外原地旋转角度（deg，默认 180°）
+        // 用途：让机头再转 180° 回到便于降落/对准降落标的朝向
+        // <=0 表示不做这一步，直接进入 RETURN_FINISHED
+        double return_align_extra_yaw_deg = 180.0;
+        // 对准阶段允许的 yaw 角速度（deg/s）；<=0 表示沿用 parameters/yaw_speed_dps
+        double return_align_yaw_speed_dps = 0.0;
+        // 对准阶段的目标时长（s，默认 10）：>0 时按“角度/时长”反算角速度，优先于上面两项
+        double return_align_duration_s = 10.0;
+        // 由上面两项换算而来，内部使用
+        double return_align_yaw_speed_radps = 0.0;
     };
 
     // 初始化流程
@@ -170,6 +182,9 @@ private:
     void EnterPausedLocked();
     void EnterFinishedLocked();
     void EnterReturningLocked();
+    // 返航到达第一个停留点后的“降落前对准”：原地额外旋转
+    // return_align_extra_yaw_deg（默认 180°）。返回 false 表示无需对准。
+    bool EnterReturnAlignLocked();
     void EnterReturnFinishedLocked();
     const char* StateName() const;
 
@@ -234,6 +249,9 @@ private:
     // 当前追踪方向：false=正方向（index 递增），true=返航（index 递减）
     // PAUSED 期间保留，用于判断 resume 时回到 RUNNING 还是 RETURNING
     bool reverse_ = false;
+
+    // 返航末段“降落前对准”的目标 yaw（RETURN_ALIGN 状态使用）
+    double return_align_target_yaw_ = 0.0;
 
     // 限幅器：XY 在世界系下分两个轴跑独立限幅器，
     // 这样航点切换时方向跳变可被限幅器自然处理为平滑过渡（即"切弯"）。

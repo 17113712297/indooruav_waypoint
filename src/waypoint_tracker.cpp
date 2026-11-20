@@ -210,6 +210,30 @@ void WaypointTracker::LoadParameters(ros::NodeHandle& pnh) {
     nh_.param<bool>(p + "parameters/reverse_flip_yaw",
                     config_.reverse_flip_yaw, true);
 
+    // 返航回到第一个停留点后、切 Land 之前的额外原地旋转（deg）
+    nh_.param<double>(p + "parameters/return_align_extra_yaw_deg",
+                      config_.return_align_extra_yaw_deg, 180.0);
+    // 该旋转允许的角速度（deg/s）；<=0 表示沿用 yaw_speed_dps
+    nh_.param<double>(p + "parameters/return_align_yaw_speed_dps",
+                      config_.return_align_yaw_speed_dps, 0.0);
+    // 该旋转的目标时长（s）；>0 时优先按“角度 / 时长”反算角速度，实现对“约 N 秒转完”的控制
+    nh_.param<double>(p + "parameters/return_align_duration_s",
+                      config_.return_align_duration_s, 10.0);
+
+    if (config_.return_align_duration_s > 0.1 &&
+        std::fabs(config_.return_align_extra_yaw_deg) > 1e-3) {
+        // 按目标时长反算：180° / 10s = 18°/s
+        const double align_angle_rad =
+            std::fabs(DegToRad(config_.return_align_extra_yaw_deg));
+        config_.return_align_yaw_speed_radps =
+            align_angle_rad / config_.return_align_duration_s;
+    } else if (config_.return_align_yaw_speed_dps > 0.0) {
+        config_.return_align_yaw_speed_radps =
+            DegToRad(config_.return_align_yaw_speed_dps);
+    } else {
+        config_.return_align_yaw_speed_radps = config_.yaw_speed_radps;
+    }
+
     // 数值兜底：增益必须非负
     config_.kp_xy = std::max(config_.kp_xy, 0.0);
     config_.kp_z = std::max(config_.kp_z, 0.0);
@@ -245,6 +269,16 @@ void WaypointTracker::LoadParameters(ros::NodeHandle& pnh) {
              config_.return_service_name.c_str(),
              config_.return_complete_service_name.c_str(),
              config_.reverse_flip_yaw ? "true" : "false");
+    const double align_nominal_s =
+        config_.return_align_yaw_speed_radps > 1e-6
+            ? std::fabs(DegToRad(config_.return_align_extra_yaw_deg)) /
+                  config_.return_align_yaw_speed_radps
+            : 0.0;
+    ROS_INFO("[WaypointTracker] return_align_extra_yaw=%.1f deg (before landing, <=0 disables), "
+             "align_yaw_speed=%.1f deg/s (nominal %.1f s)",
+             config_.return_align_extra_yaw_deg,
+             config_.return_align_yaw_speed_radps * 180.0 / kPi,
+             align_nominal_s);
 }
 
 // =============================================================================
@@ -626,6 +660,7 @@ void WaypointTracker::EnterIdleLocked() {
     state_ = State::IDLE;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
+    yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
     ResetLimiters();
     last_control_time_ = ros::Time();
 }
@@ -636,6 +671,7 @@ void WaypointTracker::EnterRunningLocked() {
     // 每次进入 RUNNING 都从当前航点的“原地旋转”阶段开始；
     // 限幅器一律清零，保证旋转从静止起步，避免 pause/stop 残留状态污染。
     phase_ = Phase::PHASE_ROTATE;
+    yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
     ResetLimiters();
     last_control_time_ = ros::Time();
 }
@@ -644,6 +680,7 @@ void WaypointTracker::EnterPausedLocked() {
     state_ = State::PAUSED;
     // reverse_ 刻意不清零：暂停只是冻结，方向要留到 resume 时使用
     phase_ = Phase::PHASE_ROTATE;
+    yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
     ResetLimiters();
     last_control_time_ = ros::Time();
 }
@@ -652,6 +689,7 @@ void WaypointTracker::EnterFinishedLocked() {
     state_ = State::FINISHED;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
+    yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
     ResetLimiters();
     last_control_time_ = ros::Time();
     ROS_INFO("[WaypointTracker] All waypoints completed. Holding position.");
@@ -681,10 +719,57 @@ void WaypointTracker::EnterReturningLocked() {
     }
 }
 
+// 返航到达第一个停留点（index 0）后、进入 RETURN_FINISHED 之前的“降落前对准”：
+// 在原地再旋转 return_align_extra_yaw_deg（默认 180°），让机头朝向回到便于降落的方向，
+// 转到位后再进入 RETURN_FINISHED（由它通知状态机切 Land）。
+// 返回 false 表示参数 <=0（不做额外旋转），调用方直接走 RETURN_FINISHED。
+bool WaypointTracker::EnterReturnAlignLocked() {
+    if (waypoints_.empty()) {
+        return false;
+    }
+
+    const double extra_rad = DegToRad(config_.return_align_extra_yaw_deg);
+    if (std::fabs(extra_rad) < 1e-6) {
+        return false;
+    }
+
+    // 返航末段本来的指令朝向：反方向飞行时已翻转 180°（与 ComputeDesiredWorldVelocities 一致）
+    const double base_yaw = config_.reverse_flip_yaw
+                                ? waypoints_.front().yaw_rad + kPi
+                                : waypoints_.front().yaw_rad;
+    return_align_target_yaw_ = NormalizeAngleRad(base_yaw + extra_rad);
+
+    state_ = State::RETURN_ALIGN;
+    phase_ = Phase::PHASE_ROTATE;
+    // reverse_ 保持 true：RETURN_ALIGN 只做原地旋转，不参与追踪判定
+    // 对准阶段可用独立（更快）的 yaw 角速度上限；离开本状态时由各 Enter*Locked 恢复
+    if (config_.return_align_yaw_speed_radps >
+        config_.yaw_limits.v_max + 1e-9) {
+        SmoothVelocityLimiter::Limits align_limits = config_.yaw_limits;
+        align_limits.v_max = config_.return_align_yaw_speed_radps;
+        yaw_limiter_.SetLimits(align_limits);
+    }
+    ResetLimiters();
+    // 刻意不重置 last_control_time_：保持 dt 连续，限幅器从 0 平滑起步
+
+    ROS_INFO("[WaypointTracker] Return reached first waypoint (index 0). "
+             "Rotating %.1f deg in place for landing alignment "
+             "(target yaw=%.1f deg, tolerance=%.1f deg, yaw_speed=%.1f deg/s, ~%.1f s).",
+             config_.return_align_extra_yaw_deg,
+             return_align_target_yaw_ * 180.0 / kPi,
+             config_.yaw_rotation_tolerance_rad * 180.0 / kPi,
+             config_.return_align_yaw_speed_radps * 180.0 / kPi,
+             config_.return_align_yaw_speed_radps > 1e-6
+                 ? std::fabs(extra_rad) / config_.return_align_yaw_speed_radps
+                 : 0.0);
+    return true;
+}
+
 void WaypointTracker::EnterReturnFinishedLocked() {
     state_ = State::RETURN_FINISHED;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
+    yaw_limiter_.SetLimits(config_.yaw_limits);  // 对准阶段若改过限幅，这里恢复
     ResetLimiters();
     last_control_time_ = ros::Time();
     ROS_INFO("[WaypointTracker] Return finished at first waypoint. Holding position, "
@@ -698,6 +783,7 @@ const char* WaypointTracker::StateName() const {
         case State::PAUSED:          return "PAUSED";
         case State::FINISHED:        return "FINISHED";
         case State::RETURNING:       return "RETURNING";
+        case State::RETURN_ALIGN:    return "RETURN_ALIGN";
         case State::RETURN_FINISHED: return "RETURN_FINISHED";
         default:                     return "UNKNOWN";
     }
@@ -849,14 +935,16 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
         // 追踪态：正方向 RUNNING 与反方向 RETURNING 共用同一套追踪逻辑，
         // 区别只在“到达后 index 怎么走”和“目标 yaw 是否翻转”。
         const bool tracking = (state_ == State::RUNNING || state_ == State::RETURNING);
+        // 返航末段降落对准：只做原地 yaw 旋转，不追踪位置
+        const bool aligning = (state_ == State::RETURN_ALIGN);
         const bool reverse = (state_ == State::RETURNING);
         // 保持成员与当前方向一致（PAUSED 时不被覆盖，留给 resume 判断）
         if (tracking) {
             reverse_ = reverse;
         }
 
-        // 非追踪状态：维持悬停
-        if (!tracking) {
+        // 非追踪状态：维持悬停（RETURN_ALIGN 需要在原地转 yaw，单独处理）
+        if (!tracking && !aligning) {
             // 持续以低频发零速指令，避免飞控失控保护
             // （IDLE/PAUSED/FINISHED/RETURN_FINISHED 都走这里）
             ResetLimiters();
@@ -874,7 +962,7 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                 return_complete_pending_ = true;
             }
         } else {
-            // RUNNING / RETURNING：执行追踪逻辑
+            // RUNNING / RETURNING / RETURN_ALIGN：需要里程计的控制逻辑
 
             if (!has_odometry_) {
                 ROS_WARN_THROTTLE(
@@ -913,8 +1001,41 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                     }
                     last_control_time_ = now;
 
-                    // 防御：waypoints_.empty() 已经在状态进入 RUNNING 时被拦截
-                    if (waypoints_.empty() ||
+                    if (aligning) {
+                        // ── 返航末段：降前对准，原地再转 return_align_extra_yaw_deg ──
+                        const double current_yaw = GetYawFromQuaternion(
+                            latest_odometry_.pose.pose.orientation);
+                        const double yaw_err = NormalizeAngleRad(
+                            return_align_target_yaw_ - current_yaw);
+                        const double abs_yaw_err = std::fabs(yaw_err);
+
+                        if (abs_yaw_err <= config_.yaw_rotation_tolerance_rad) {
+                            // 对准完成：进入 RETURN_FINISHED，由它通知上层切 Land
+                            EnterReturnFinishedLocked();
+                            publish_cmd = true;
+                            publish_desired_step = false;
+                        } else {
+                            const double v_stop_yaw = std::sqrt(
+                                2.0 * config_.yaw_limits.a_max * abs_yaw_err);
+                            const double v_p_yaw =
+                                config_.kp_yaw_rotate * abs_yaw_err;
+                            const double yaw_speed_mag = std::min(
+                                {config_.return_align_yaw_speed_radps,
+                                 v_stop_yaw, v_p_yaw});
+                            out_cmd.linear.x = 0.0;
+                            out_cmd.linear.y = 0.0;
+                            out_cmd.linear.z = 0.0;
+                            out_cmd.angular.z = yaw_limiter_.Update(
+                                SignOf(yaw_err) * yaw_speed_mag, dt);
+                            publish_cmd = true;
+                            publish_desired_step = true;
+                            ROS_INFO_THROTTLE(
+                                1.0,
+                                "[WaypointTracker] Return landing alignment: "
+                                "yaw_err=%.1f deg, yaw_rate=%.2f rad/s",
+                                abs_yaw_err * 180.0 / kPi, out_cmd.angular.z);
+                        }
+                    } else if (waypoints_.empty() ||
                         current_index_ >= waypoints_.size()) {
                         EnterFinishedLocked();
                         publish_cmd = true;
@@ -942,13 +1063,20 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                             const bool current_is_stop = waypoints_[current_index_].stop;
 
                             if (reverse) {
-                                // ── 返航方向：索引递减，到 index 0 即返航结束 ──
+                                // ── 返航方向：索引递减，到 index 0 即回到第一个停留点 ──
                                 if (old_index == 0) {
-                                    ROS_INFO("[WaypointTracker] Return reached first waypoint "
-                                             "(index 0). Return finished.");
-                                    EnterReturnFinishedLocked();
-                                    publish_cmd = true;
-                                    publish_desired_step = false;
+                                    // 回到第一个 stop 点后，先原地再转一个角度做降落对准，
+                                    // 转到位才进入 RETURN_FINISHED（再通知上层切 Land）
+                                    if (EnterReturnAlignLocked()) {
+                                        publish_cmd = true;  // 本 tick 先零速
+                                        publish_desired_step = true;
+                                    } else {
+                                        ROS_INFO("[WaypointTracker] Return reached first waypoint "
+                                                 "(index 0). Return finished.");
+                                        EnterReturnFinishedLocked();
+                                        publish_cmd = true;
+                                        publish_desired_step = false;
+                                    }
                                 } else {
                                     --current_index_;
                                     // 反向到达一个航点后同样原地转向再前进，

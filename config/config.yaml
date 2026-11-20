@@ -19,7 +19,7 @@ indooruav_waypoint:
       # 发布的停留点到达编号话题（stop 点到达时发布 1-based 序号）
       stop_arrived: /Odometry_waypointsid
       # 追踪器状态上报（JSON 字符串，2Hz）：
-      # {"state":"RUNNING|PAUSED|RETURNING|RETURN_FINISHED|IDLE|FINISHED",
+      # {"state":"RUNNING|PAUSED|RETURNING|RETURN_ALIGN|RETURN_FINISHED|IDLE|FINISHED",
       #  "index":3,"total":12,"reverse":false}
       status: indooruav_controller/waypoint_tracker/status
 
@@ -110,6 +110,23 @@ indooruav_waypoint:
       #   true  -> 机头朝反方向行进方向（推荐，避免长距离倒飞）
       #   false -> 沿用去程记录的朝向，机头不变，飞机尾部朝前
       reverse_flip_yaw: true
+
+      # 返航回到第一个 stop=true 航点后、切入降落（Land）之前的额外原地旋转角度（度）
+      # 用途：机头再转 180°，转回便于降落/对准降落标的的朝向，转到位后才发 return_complete
+      #   180.0 -> 额外转半圈（默认）
+      #   0     -> 不做这一步，到达第一个航点后直接切 Land
+      return_align_extra_yaw_deg: 180.0
+
+      # 上述"降前对准"旋转的目标时长（秒）
+      #   >0  -> 按"角度 / 时长"反算角速度，优先于下面的 return_align_yaw_speed_dps
+      #   10.0（默认）-> 180° 用约 10~11 s 转完（≈18°/s，不再受 yaw_speed_dps=10 的限制）
+      #   0            -> 关闭时长控制，改用 return_align_yaw_speed_dps
+      # 注：时长按"匀速 + 末端 P 收敛"估算，实际会多 0.5 s 左右的加减速与末端收尾
+      return_align_duration_s: 10.0
+
+      # 关闭时长控制时使用的角速度（°/s）
+      #   0（默认）-> 沿用上面的 yaw_speed_dps
+      return_align_yaw_speed_dps: 0.0
 
   # ============================================================
   # 航点录制器：waypoint_recorder_node
