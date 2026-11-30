@@ -17,6 +17,7 @@
 #include <nav_msgs/Path.h>
 #include <ros/ros.h>
 #include <std_srvs/Trigger.h>
+#include <indooruav_msgs/RecordWaypointPitch.h>
 
 namespace indooruav_waypoint {
 
@@ -35,6 +36,8 @@ private:
         double z_m = 0.0;
         double yaw_deg = 0.0;  // 文件以度存储，这里直接保存度
         bool stop = false;     // true=停留点, false=穿越点
+        bool has_gimbal_pitch = false;
+        double gimbal_pitch = 0.0;
     };
 
     struct Config {
@@ -43,6 +46,7 @@ private:
         std::string global_path_topic;
         std::string odometry_path_topic;
         std::string record_service_name;
+        std::string record_pitch_service_name;
         std::string save_service_name;
         std::string clear_service_name;
         std::string auto_record_start_service_name;
@@ -65,6 +69,9 @@ private:
 
     bool RecordServiceCallback(std_srvs::Trigger::Request& req,
                                std_srvs::Trigger::Response& res);
+    bool RecordPitchServiceCallback(indooruav_msgs::RecordWaypointPitch::Request& req,
+                                    indooruav_msgs::RecordWaypointPitch::Response& res);
+    bool RecordWaypoint(bool has_pitch, double pitch, std::string* message);
     bool SaveServiceCallback(std_srvs::Trigger::Request& req,
                              std_srvs::Trigger::Response& res);
     bool ClearServiceCallback(std_srvs::Trigger::Request& req,
@@ -87,6 +94,7 @@ private:
     ros::Subscriber global_path_subscriber_;
     ros::Publisher odometry_path_publisher_;
     ros::ServiceServer record_service_;
+    ros::ServiceServer record_pitch_service_;
     ros::ServiceServer save_service_;
     ros::ServiceServer clear_service_;
     ros::ServiceServer auto_record_start_service_;

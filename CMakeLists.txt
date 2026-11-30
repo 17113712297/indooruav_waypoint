@@ -6,6 +6,7 @@ add_compile_options(-std=c++14 -Wall -Wextra)
 find_package(catkin REQUIRED COMPONENTS
   roscpp
   roslib
+  indooruav_msgs
   std_srvs
   std_msgs
   geometry_msgs
@@ -16,7 +17,7 @@ find_package(yaml-cpp REQUIRED)
 
 catkin_package(
   INCLUDE_DIRS include
-  CATKIN_DEPENDS roscpp roslib std_srvs std_msgs geometry_msgs nav_msgs
+  CATKIN_DEPENDS roscpp roslib indooruav_msgs std_srvs std_msgs geometry_msgs nav_msgs
 )
 
 include_directories(
@@ -34,6 +35,7 @@ target_link_libraries(waypoint_tracker_node
   ${catkin_LIBRARIES}
   ${YAML_CPP_LIBRARIES}
 )
+add_dependencies(waypoint_tracker_node ${catkin_EXPORTED_TARGETS})
 
 # ----- waypoint_recorder -----
 add_executable(waypoint_recorder_node
@@ -44,6 +46,7 @@ target_link_libraries(waypoint_recorder_node
   ${catkin_LIBRARIES}
   ${YAML_CPP_LIBRARIES}
 )
+add_dependencies(waypoint_recorder_node ${catkin_EXPORTED_TARGETS})
 
 install(TARGETS waypoint_tracker_node waypoint_recorder_node
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}

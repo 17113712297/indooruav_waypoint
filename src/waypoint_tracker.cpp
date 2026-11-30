@@ -361,6 +361,14 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
             const double yaw_deg = node["yaw_deg"].as<double>();
             wp.yaw_rad = NormalizeAngleRad(DegToRad(yaw_deg));
             wp.stop = node["stop"] ? node["stop"].as<bool>() : false;
+            wp.has_gimbal_pitch = static_cast<bool>(node["gimbal_pitch"]);
+            if (wp.has_gimbal_pitch) {
+                wp.gimbal_pitch = node["gimbal_pitch"].as<double>();
+                if (!std::isfinite(wp.gimbal_pitch) || wp.gimbal_pitch < -180.0 || wp.gimbal_pitch > 180.0) {
+                    ROS_WARN("[WaypointTracker] invalid gimbal_pitch at index %zu; using current angle", i);
+                    wp.has_gimbal_pitch = false;
+                }
+            }
             waypoints_.push_back(wp);
         }
     } catch (const YAML::Exception& e) {
@@ -468,6 +476,11 @@ void WaypointTracker::SetupRosInterfaces() {
         nh_.advertise<nav_msgs::Odometry>(config_.desired_odometry_topic, 5, false);
     stop_arrived_publisher_ =
         nh_.advertise<std_msgs::UInt32>(config_.stop_arrived_topic, 5, false);
+    stop_action_publisher_ = nh_.advertise<std_msgs::String>(
+        "indooruav_controller/waypoint_tracker/stop_action", 5, false);
+    stop_action_done_subscriber_ = nh_.subscribe<std_msgs::UInt32>(
+        "indooruav_controller/waypoint_tracker/stop_action_done", 5,
+        &WaypointTracker::StopActionDoneCallback, this);
     status_publisher_ =
         nh_.advertise<std_msgs::String>(config_.status_topic, 5, false);
 
@@ -515,6 +528,11 @@ void WaypointTracker::OdometryCallback(const nav_msgs::Odometry::ConstPtr& msg) 
     stale_zero_command_sent_ = false;
 }
 
+void WaypointTracker::StopActionDoneCallback(const std_msgs::UInt32::ConstPtr& msg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_action_pending_ && msg->data == stop_action_sequence_) stop_action_done_ = true;
+}
+
 // =============================================================================
 // 服务回调
 // =============================================================================
@@ -524,6 +542,12 @@ bool WaypointTracker::StartServiceCallback(std_srvs::Empty::Request& req,
     (void)req;
     (void)res;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ != State::PAUSED) {
+        nh_.param<bool>("/indooruav_waypoint/waypoint_tracker/global_pitch_override",
+                        global_pitch_override_, false);
+        nh_.param<double>("/indooruav_waypoint/waypoint_tracker/global_pitch_deg",
+                          global_pitch_deg_, -45.0);
+    }
 
     if (!initialized_ || waypoints_.empty()) {
         ROS_WARN("[WaypointTracker] Start rejected: not initialized or no waypoints.");
@@ -658,6 +682,7 @@ bool WaypointTracker::ReturnServiceCallback(std_srvs::Empty::Request& req,
 
 void WaypointTracker::EnterIdleLocked() {
     state_ = State::IDLE;
+    stop_action_pending_ = false;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
     yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
@@ -699,6 +724,7 @@ void WaypointTracker::EnterFinishedLocked() {
 // 之所以回退一个，是因为 current_index_ 表示"正在飞往的目标"，
 // 返航的第一步应当回到"上一个已经离开的航点"。
 void WaypointTracker::EnterReturningLocked() {
+    stop_action_pending_ = false;
     if (waypoints_.empty()) {
         state_ = State::IDLE;
         reverse_ = false;
@@ -923,11 +949,37 @@ void WaypointTracker::ReturnCompleteTimerCallback(const ros::TimerEvent&) {
 }
 
 void WaypointTracker::RunControlStep(const ros::Time& now) {
+    bool handling_stop = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_action_pending_) {
+            handling_stop = true;
+            if (state_ == State::RUNNING &&
+                (stop_action_done_ || (now - stop_action_started_).toSec() >= 3.5)) {
+                if (!stop_action_done_) ROS_WARN("[WaypointTracker] stop action %u timed out", stop_action_sequence_);
+                stop_action_pending_ = false;
+                stop_action_done_ = false;
+                ++current_index_;
+                if (current_index_ >= waypoints_.size()) EnterFinishedLocked();
+                else {
+                    phase_ = Phase::PHASE_ROTATE;
+                    ResetLimiters();
+                    last_control_time_ = ros::Time();
+                }
+            }
+        }
+    }
+    if (handling_stop) {
+        PublishZeroVelocityCommand();
+        PublishStatus();
+        return;
+    }
     geometry_msgs::Twist out_cmd;
     bool publish_zero_once = false;
     bool publish_cmd = false;
     bool publish_desired_step = false;
     int stop_arrived_number = 0;
+    std::string stop_action_request;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1096,49 +1148,52 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                                 // 返航途中刻意不发布 stop_arrived：
                                 // 该话题会触发前端的航点拍照/回传逻辑，反向经过时不应重复触发。
                             } else {
-                                // ── 正方向：索引递增（原有逻辑） ──
-                                ++current_index_;
-
                                 if (current_is_stop) {
                                     ROS_INFO("[WaypointTracker] Arrived at stop waypoint #%d (index %zu/%zu)",
                                              waypoints_[old_index].stop_number,
                                              old_index,
                                              waypoints_.empty() ? 0 : (waypoints_.size() - 1));
                                     stop_arrived_number = waypoints_[old_index].stop_number;
+                                    stop_action_pending_ = true;
+                                    stop_action_done_ = false;
+                                    stop_action_started_ = now;
+                                    ++stop_action_sequence_;
+                                    const Waypoint& wp = waypoints_[old_index];
+                                    const bool valid = global_pitch_override_ || wp.has_gimbal_pitch;
+                                    const double pitch = global_pitch_override_ ? global_pitch_deg_ : wp.gimbal_pitch;
+                                    char request[128];
+                                    std::snprintf(request, sizeof(request), "%u,%u,%zu,%u,%.3f",
+                                                  stop_action_sequence_, wp.stop_number, old_index,
+                                                  valid ? 1u : 0u, pitch);
+                                    stop_action_request = request;
+                                    ResetLimiters();
+                                    out_cmd = geometry_msgs::Twist();
+                                    publish_cmd = true;
+                                    publish_desired_step = true;
                                 } else {
+                                    ++current_index_;
                                     ROS_DEBUG("[WaypointTracker] Arrived at waypoint %zu/%zu (pass-through)",
                                               old_index,
                                               waypoints_.empty() ? 0 : (waypoints_.size() - 1));
-                                }
-
-                                if (current_index_ >= waypoints_.size()) {
-                                    EnterFinishedLocked();
-                                    publish_cmd = true;
-                                    publish_desired_step = false;
-                                } else if (current_is_stop) {
-                                    // 停留点到达：走原有流程 - ResetLimiters, PHASE_ROTATE
-                                    phase_ = Phase::PHASE_ROTATE;
-                                    ResetLimiters();
-                                    out_cmd.linear.x = 0.0;
-                                    out_cmd.linear.y = 0.0;
-                                    out_cmd.linear.z = 0.0;
-                                    out_cmd.angular.z = 0.0;
-                                    publish_cmd = true;
-                                    publish_desired_step = true;
-                                } else {
-                                    // 穿越点到达：保持 PHASE_MOVE，速度无缝衔接
-                                    phase_ = Phase::PHASE_MOVE;
-                                    double vx_body = 0.0;
-                                    double vy_body = 0.0;
-                                    TransformWorldFluVelocityToBodyFlu(
-                                        vx_world, vy_world, current_yaw,
-                                        &vx_body, &vy_body);
-                                    out_cmd.linear.x = vx_body;
-                                    out_cmd.linear.y = vy_body;
-                                    out_cmd.linear.z = vz_world;
-                                    out_cmd.angular.z = vyaw;
-                                    publish_cmd = true;
-                                    publish_desired_step = true;
+                                    if (current_index_ >= waypoints_.size()) {
+                                        EnterFinishedLocked();
+                                        publish_cmd = true;
+                                        publish_desired_step = false;
+                                    } else {
+                                        // 穿越点到达：保持 PHASE_MOVE，速度无缝衔接
+                                        phase_ = Phase::PHASE_MOVE;
+                                        double vx_body = 0.0;
+                                        double vy_body = 0.0;
+                                        TransformWorldFluVelocityToBodyFlu(
+                                            vx_world, vy_world, current_yaw,
+                                            &vx_body, &vy_body);
+                                        out_cmd.linear.x = vx_body;
+                                        out_cmd.linear.y = vy_body;
+                                        out_cmd.linear.z = vz_world;
+                                        out_cmd.angular.z = vyaw;
+                                        publish_cmd = true;
+                                        publish_desired_step = true;
+                                    }
                                 }
                             }
                         } else {
@@ -1176,6 +1231,11 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
         msg.data = stop_arrived_number;
         stop_arrived_publisher_.publish(msg);
         ROS_INFO("[WaypointTracker] Published stop_arrived: %u", msg.data);
+    }
+    if (!stop_action_request.empty()) {
+        std_msgs::String msg;
+        msg.data = stop_action_request;
+        stop_action_publisher_.publish(msg);
     }
 
     if (publish_cmd) {
