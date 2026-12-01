@@ -14,8 +14,16 @@
        default="$(find indooruav_waypoint)/config/config.yaml"/>
 
   <rosparam command="load" file="$(arg config_file)"/>
+  <arg name="http_patrol" default="false"/>
   <arg name="forward_obstacle_pause_config" default=""/>
+  <arg name="forward_pause_cloud_frame" default=""/>
+  <arg name="forward_pause_source_ros_clock" default="false"/>
   <group if="$(eval arg('forward_obstacle_pause_config') != '')">
+    <include if="$(arg http_patrol)" file="$(find indooruav_avoidance)/launch/livox_observation.launch">
+      <arg name="expected_sensor_frame" value="$(arg forward_pause_cloud_frame)"/>
+      <arg name="source_ros_clock" value="$(arg forward_pause_source_ros_clock)"/>
+      <arg name="required" value="true"/>
+    </include>
     <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true"/>
     <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
       <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
@@ -26,5 +34,6 @@
         type="waypoint_tracker_node"
         name="waypoint_tracker_node"
         output="screen"
-        respawn="false"/>
+        respawn="false"
+        required="$(arg http_patrol)"/>
 </launch>
