@@ -118,6 +118,8 @@ void WaypointRecorder::LoadParameters(ros::NodeHandle& pnh) {
                            std::string("indooruav_controller/waypoint_recorder/record"));
     nh_.param<std::string>(p + "services/record_pitch", config_.record_pitch_service_name,
                            std::string("indooruav_controller/waypoint_recorder/record_pitch"));
+    nh_.param<std::string>(p + "services/record_transition", config_.record_transition_service_name,
+                           std::string("indooruav_controller/waypoint_recorder/record_transition"));
     nh_.param<std::string>(p + "services/save",
                            config_.save_service_name,
                            std::string("indooruav_controller/waypoint_recorder/save"));
@@ -167,6 +169,8 @@ void WaypointRecorder::SetupRosInterfaces() {
         &WaypointRecorder::RecordServiceCallback, this);
     record_pitch_service_ = nh_.advertiseService(
         config_.record_pitch_service_name, &WaypointRecorder::RecordPitchServiceCallback, this);
+    record_transition_service_ = nh_.advertiseService(
+        config_.record_transition_service_name, &WaypointRecorder::RecordTransitionServiceCallback, this);
     save_service_ = nh_.advertiseService(
         config_.save_service_name,
         &WaypointRecorder::SaveServiceCallback, this);
@@ -274,7 +278,23 @@ bool WaypointRecorder::RecordPitchServiceCallback(
     return true;
 }
 
-bool WaypointRecorder::RecordWaypoint(bool has_pitch, double pitch, std::string* message) {
+bool WaypointRecorder::RecordTransitionServiceCallback(
+    indooruav_msgs::RecordWaypointTransition::Request& req,
+    indooruav_msgs::RecordWaypointTransition::Response& res) {
+    if (req.transition != indooruav_msgs::RecordWaypointTransition::Request::START &&
+        req.transition != indooruav_msgs::RecordWaypointTransition::Request::END) {
+        res.success = false;
+        res.message = "Invalid transition: expected START (1) or END (2)";
+        return true;
+    }
+    const std::string transition =
+        req.transition == indooruav_msgs::RecordWaypointTransition::Request::START ? "start" : "end";
+    res.success = RecordWaypoint(req.has_pitch, req.pitch, &res.message, transition);
+    return true;
+}
+
+bool WaypointRecorder::RecordWaypoint(bool has_pitch, double pitch, std::string* message,
+                                      const std::string& transition) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (has_pitch && (!std::isfinite(pitch) || pitch < -180.0 || pitch > 180.0)) {
@@ -298,6 +318,7 @@ bool WaypointRecorder::RecordWaypoint(bool has_pitch, double pitch, std::string*
         GetYawFromQuaternion(latest_odometry_.pose.pose.orientation);
     wp.yaw_deg = RadToDeg(yaw_rad);
     wp.stop = true;
+    wp.transition = transition;
     wp.has_gimbal_pitch = has_pitch;
     wp.gimbal_pitch = pitch;
     waypoints_.push_back(wp);
@@ -484,6 +505,14 @@ bool WaypointRecorder::LoadExistingWaypoints() {
             wp.z_m = node["z"].as<double>();
             wp.yaw_deg = node["yaw_deg"].as<double>();
             wp.stop = node["stop"] ? node["stop"].as<bool>() : false;
+            if (const YAML::Node transition = node["transition"]) {
+                const std::string label = transition.IsScalar() ? transition.Scalar() : "";
+                if (label == "start" || label == "enter_roof_cruise") wp.transition = "start";
+                else if (label == "end" || label == "exit_roof_cruise") wp.transition = "end";
+                else if (label != "void" && label != "none") {
+                    ROS_WARN("[WaypointRecorder] invalid transition at index %zu; using void", i);
+                }
+            }
             wp.has_gimbal_pitch = static_cast<bool>(node["gimbal_pitch"]);
             if (wp.has_gimbal_pitch) wp.gimbal_pitch = node["gimbal_pitch"].as<double>();
             waypoints_.push_back(wp);
@@ -528,7 +557,7 @@ bool WaypointRecorder::SaveWaypointsToFile(std::string* error_message) {
     ofs << "# indooruav_waypoint recorded waypoints\n";
     ofs << "# generated_at: " << CurrentTimestampString() << "\n";
     ofs << "# count: " << waypoints_.size() << "\n";
-    ofs << "# fields: x [m], y [m], z [m], yaw_deg [deg], stop [bool], gimbal_pitch [deg, optional]\n";
+    ofs << "# fields: x [m], y [m], z [m], yaw_deg [deg], stop [bool], transition [void/start/end], gimbal_pitch [deg, optional]\n";
     // 从 localize.yaml 读取 pcd_name 作为 map3d_name
     std::string map3d_name = ReadPcdNameFromLocalizeYaml();
     if (!map3d_name.empty()) {
@@ -547,7 +576,8 @@ bool WaypointRecorder::SaveWaypointsToFile(std::string* error_message) {
                 << ", y: " << std::setprecision(3) << wp.y_m
                 << ", z: " << std::setprecision(3) << wp.z_m
                 << ", yaw_deg: " << std::setprecision(1) << wp.yaw_deg
-                << ", stop: " << (wp.stop ? "true" : "false");
+                << ", stop: " << (wp.stop ? "true" : "false")
+                << ", transition: " << wp.transition;
             if (wp.stop && wp.has_gimbal_pitch) {
                 ofs << ", gimbal_pitch: " << std::setprecision(1) << wp.gimbal_pitch;
             }

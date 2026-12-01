@@ -429,7 +429,7 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
 
     observable_boundaries_ = false;
     staged_waypoints_.clear();
-    staged_route_error_ = "require exactly one enter_roof_cruise followed by one exit_roof_cruise";
+    staged_route_error_ = "require exactly one start followed by one end";
     ++route_revision_;
     bool has_transition_field = false;
     waypoints_.clear();
@@ -439,7 +439,10 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
             const YAML::Node& node = root["waypoints"][i];
             Waypoint wp;
             wp.source_index = i;
-            has_transition_field = has_transition_field || static_cast<bool>(node["transition"]);
+            if (const YAML::Node transition = node["transition"]) {
+                has_transition_field = has_transition_field || !transition.IsScalar() ||
+                    (transition.Scalar() != "void" && transition.Scalar() != "none");
+            }
             wp.x_m = node["x"].as<double>();
             wp.y_m = node["y"].as<double>();
             wp.z_m = node["z"].as<double>();

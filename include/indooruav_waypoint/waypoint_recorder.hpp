@@ -18,6 +18,7 @@
 #include <ros/ros.h>
 #include <std_srvs/Trigger.h>
 #include <indooruav_msgs/RecordWaypointPitch.h>
+#include <indooruav_msgs/RecordWaypointTransition.h>
 
 namespace indooruav_waypoint {
 
@@ -36,6 +37,7 @@ private:
         double z_m = 0.0;
         double yaw_deg = 0.0;  // 文件以度存储，这里直接保存度
         bool stop = false;     // true=停留点, false=穿越点
+        std::string transition = "void";
         bool has_gimbal_pitch = false;
         double gimbal_pitch = 0.0;
     };
@@ -47,6 +49,7 @@ private:
         std::string odometry_path_topic;
         std::string record_service_name;
         std::string record_pitch_service_name;
+        std::string record_transition_service_name;
         std::string save_service_name;
         std::string clear_service_name;
         std::string auto_record_start_service_name;
@@ -71,7 +74,10 @@ private:
                                std_srvs::Trigger::Response& res);
     bool RecordPitchServiceCallback(indooruav_msgs::RecordWaypointPitch::Request& req,
                                     indooruav_msgs::RecordWaypointPitch::Response& res);
-    bool RecordWaypoint(bool has_pitch, double pitch, std::string* message);
+    bool RecordTransitionServiceCallback(indooruav_msgs::RecordWaypointTransition::Request& req,
+                                        indooruav_msgs::RecordWaypointTransition::Response& res);
+    bool RecordWaypoint(bool has_pitch, double pitch, std::string* message,
+                        const std::string& transition = "void");
     bool SaveServiceCallback(std_srvs::Trigger::Request& req,
                              std_srvs::Trigger::Response& res);
     bool ClearServiceCallback(std_srvs::Trigger::Request& req,
@@ -95,6 +101,7 @@ private:
     ros::Publisher odometry_path_publisher_;
     ros::ServiceServer record_service_;
     ros::ServiceServer record_pitch_service_;
+    ros::ServiceServer record_transition_service_;
     ros::ServiceServer save_service_;
     ros::ServiceServer clear_service_;
     ros::ServiceServer auto_record_start_service_;

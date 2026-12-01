@@ -70,13 +70,15 @@ StagedRoute ParseStagedRoute(const YAML::Node& root) {
             }
             if (const YAML::Node transition = node["transition"]) {
                 const std::string label = transition.as<std::string>();
-                if (label == "enter_roof_cruise" && route.enter == points.size() && route.exit == points.size()) {
+                if ((label == "start" || label == "enter_roof_cruise") &&
+                    route.enter == points.size() && route.exit == points.size()) {
                     p.transition = Transition::EnterRoof;
                     route.enter = i;
-                } else if (label == "exit_roof_cruise" && route.enter < i && route.exit == points.size()) {
+                } else if ((label == "end" || label == "exit_roof_cruise") &&
+                           route.enter < i && route.exit == points.size()) {
                     p.transition = Transition::ExitRoof;
                     route.exit = i;
-                } else if (label != "none") {
+                } else if (label != "void" && label != "none") {
                     throw std::runtime_error("unknown, duplicate or out-of-order transition: " + label);
                 }
             }
@@ -86,7 +88,7 @@ StagedRoute ParseStagedRoute(const YAML::Node& root) {
         }
     }
     if (route.enter == points.size() || route.exit == points.size()) {
-        throw std::runtime_error("require exactly one enter_roof_cruise followed by one exit_roof_cruise");
+        throw std::runtime_error("require exactly one start followed by one end");
     }
     if (!HasMovement(route.points, 0, route.enter)) {
         throw std::runtime_error("route needs a leading ascent leg with distinct XYZ positions");
