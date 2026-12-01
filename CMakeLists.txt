@@ -55,6 +55,7 @@ target_link_libraries(waypoint_recorder_node
   ${catkin_LIBRARIES}
   ${YAML_CPP_LIBRARIES}
 )
+add_dependencies(waypoint_recorder_node ${catkin_EXPORTED_TARGETS})
 
 install(TARGETS indooruav_cruise_route waypoint_tracker_node waypoint_recorder_node
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}

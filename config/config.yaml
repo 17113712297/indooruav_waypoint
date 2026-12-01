@@ -7,6 +7,9 @@ indooruav_waypoint:
   # 航点跟踪器：waypoint_tracker_node
   # ============================================================
   waypoint_tracker:
+    # 遥控器在起飞前覆盖；未收到配置时按航点角度执行。
+    global_pitch_override: false
+    global_pitch_deg: -45.0
 
     # ----- 话题 -----
     topics:
@@ -164,6 +167,7 @@ indooruav_waypoint:
     services:
       # 触发记录当前位置为新航点（停留点，stop: true）
       record: indooruav_controller/waypoint_recorder/record
+      record_pitch: indooruav_controller/waypoint_recorder/record_pitch
       # 触发将内存中的航点列表整文件覆盖写入 YAML
       save: indooruav_controller/waypoint_recorder/save
       # 触发清空内存中的航点列表

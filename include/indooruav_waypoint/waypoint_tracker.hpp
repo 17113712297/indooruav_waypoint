@@ -92,6 +92,8 @@ private:
         double z_m = 0.0;
         double yaw_rad = 0.0;
         bool stop = false;  // true=停留点, false=穿越点
+        bool has_gimbal_pitch = false;
+        double gimbal_pitch = 0.0;
         int stop_number = 0;  // stop=true 时在航线中的序号（1-based），到达时通过话题发布
     };
 
@@ -177,7 +179,7 @@ private:
     void IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& msg,
                               bool trusted_event, const std::string& publisher,
                               const ros::M_string& connection);
-
+    void StopActionDoneCallback(const std_msgs::UInt32::ConstPtr& msg);
     void ControlTimerCallback(const ros::TimerEvent& event);
     void CruiseCompleteTimerCallback(const ros::TimerEvent& event);
     void ReturnCompleteTimerCallback(const ros::TimerEvent& event);
@@ -273,6 +275,8 @@ private:
     ros::Publisher velocity_command_publisher_;
     ros::Publisher desired_odometry_publisher_;
     ros::Publisher stop_arrived_publisher_;
+    ros::Publisher stop_action_publisher_;
+    ros::Subscriber stop_action_done_subscriber_;
     ros::ServiceServer start_service_;
     ros::Publisher cruise_stage_publisher_;
     ros::Publisher memory_route_publisher_;
@@ -357,6 +361,12 @@ private:
     std::unordered_set<std::string> retired_core_tasks_;
     std::size_t tracking_run_ = 0;
     std::size_t current_index_ = 0;
+    bool stop_action_pending_ = false;
+    bool stop_action_done_ = false;
+    uint32_t stop_action_sequence_ = 0;
+    ros::Time stop_action_started_;
+    bool global_pitch_override_ = false;
+    double global_pitch_deg_ = -45.0;
 
     // 实时里程计
     nav_msgs::Odometry latest_odometry_;
