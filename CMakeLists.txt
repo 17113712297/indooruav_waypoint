@@ -10,13 +10,16 @@ find_package(catkin REQUIRED COMPONENTS
   std_msgs
   geometry_msgs
   nav_msgs
+  indooruav_avoidance
+  indooruav_msgs
 )
 
 find_package(yaml-cpp REQUIRED)
 
 catkin_package(
+  LIBRARIES indooruav_cruise_route
   INCLUDE_DIRS include
-  CATKIN_DEPENDS roscpp roslib std_srvs std_msgs geometry_msgs nav_msgs
+  CATKIN_DEPENDS roscpp roslib std_srvs std_msgs geometry_msgs nav_msgs indooruav_avoidance indooruav_msgs
 )
 
 include_directories(
@@ -25,12 +28,20 @@ include_directories(
   ${YAML_CPP_INCLUDE_DIR}
 )
 
+add_library(indooruav_cruise_route
+  src/cruise_route.cpp
+)
+target_link_libraries(indooruav_cruise_route ${catkin_LIBRARIES} ${YAML_CPP_LIBRARIES})
+
 # ----- waypoint_tracker -----
 add_executable(waypoint_tracker_node
   node/waypoint_tracker_node.cpp
   src/waypoint_tracker.cpp
+  src/avoidance_execution.cpp
 )
+add_dependencies(waypoint_tracker_node ${catkin_EXPORTED_TARGETS})
 target_link_libraries(waypoint_tracker_node
+  indooruav_cruise_route
   ${catkin_LIBRARIES}
   ${YAML_CPP_LIBRARIES}
 )
@@ -45,7 +56,9 @@ target_link_libraries(waypoint_recorder_node
   ${YAML_CPP_LIBRARIES}
 )
 
-install(TARGETS waypoint_tracker_node waypoint_recorder_node
+install(TARGETS indooruav_cruise_route waypoint_tracker_node waypoint_recorder_node
+  ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
@@ -60,4 +73,8 @@ catkin_install_python(PROGRAMS
 
 install(DIRECTORY launch config
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+)
+
+install(FILES waypoints/fangz1.yaml
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/waypoints
 )

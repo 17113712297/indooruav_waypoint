@@ -450,3 +450,24 @@ vyaw    = vyaw_world  （机体系标量）
 | `CMakeLists.txt` | — | 构建规则（含 yaml-cpp 链接） |
 
 **总计约 1630 行 C++ 代码**，语法已通过 `g++ -std=c++14 -Wall -Wextra -fsyntax-only` 全量验证。
+
+## 巡航子阶段和航线观测
+
+航点 YAML 在两个边界点的 `transition` 分别写 `enter_roof_cruise` 和 `exit_roof_cruise`。Tracker 在实际抵达边界点的 XYZ 容差范围后切换阶段。有效分段航线保留首尾和两个边界点，`stop` 仍单独控制拍照停留业务。
+
+`/indooruav_controller/waypoint_tracker/cruise_stage` 发布 `indooruav_msgs/CruiseStage`。启用 `publish_memory_route` 时，`/indooruav_controller/waypoint_tracker/route_progress` 同时提供实际执行路线、当前目标段、任务标识、阶段和里程计。前方障碍暂停的三段模式在 Avoidance 管理。注入式策略和临时航点执行框架保留，原巡检通过常规速度话题控制。
+
+### 前方障碍触发原有暂停
+
+启用此功能时，巡检沿用三段 `off` 的航点控制。先运行已配置的 Livox 原始点云适配器，再使用已核对的空间参数启动 Tracker。
+
+```bash
+roslaunch indooruav_waypoint bringup_waypoint_tracker.launch \
+  config_file:=/absolute/tracker.yaml forward_obstacle_pause_config:=/absolute/forward-obstacle.yaml
+```
+
+构建时启用 `INDOORUAV_BUILD_SPATIAL=ON`。参数文件可以从 `indooruav_avoidance/config/spatial_observation.yaml` 复制。填写实际雷达和 Tracker 发布者、坐标系、外参和时间语义，并配置当前机体及桨叶包络、侧向余量、速度上限、处理与停机延迟、制动距离。入口会启用旧巡检的 `RouteProgress` 发布，复用现有里程计和点云采样时刻的 TF。
+
+在 Avoidance 的 YAML 中通过 `forward_pause_modes` 设置 `climb`、`roof_cruise`、`descend`。各段可选 `"off"` 或 `hover_only`。爬升与车顶巡检保留 `stage_avoidance` 名称，具体绕行实现前选用它会报配置错误。省略整个配置块时，兼容旧配置，全程正向巡航使用悬停检测。
+
+只在 Core 的正向巡航期间用有效点云查前方航线。走廊包含机体包络和预留距离，左右边缘外的回波不单独触发暂停。检测到侵入时调用当前任务的 Core 暂停服务。继续、返航使用原有人工入口。诊断可在 `/indooruav/avoidance/forward_pause/status` 查看，输入无效或过期时没有有效检测结果。

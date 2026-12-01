@@ -14,6 +14,13 @@
        default="$(find indooruav_waypoint)/config/config.yaml"/>
 
   <rosparam command="load" file="$(arg config_file)"/>
+  <arg name="forward_obstacle_pause_config" default=""/>
+  <group if="$(eval arg('forward_obstacle_pause_config') != '')">
+    <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true"/>
+    <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
+      <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
+    </include>
+  </group>
 
   <node pkg="indooruav_waypoint"
         type="waypoint_tracker_node"

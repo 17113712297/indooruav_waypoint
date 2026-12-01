@@ -1,7 +1,6 @@
 # indooruav_waypoint 仓库忽略规则
-# 运行时航点数据（不纳入版本控制）
-waypoints/
+# 运行时航点数据，仅跟踪地铁仿真的默认航线
+waypoints/*
 waypoints_pixel/
-
 __pycache__/
 .vscode/

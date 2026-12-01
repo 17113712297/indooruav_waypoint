@@ -1,9 +1,15 @@
 #include "indooruav_waypoint/waypoint_tracker.hpp"
 
 #include <algorithm>
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
+#include <boost/uuid/string_generator.hpp>
+#include <indooruav_msgs/CruiseStage.h>
+#include <indooruav_avoidance/RouteProgress.h>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,15 +34,75 @@ inline double SignOf(double v) {
     return 0.0;
 }
 
+// Only the Core mission orchestrator supplies these per-call headers. Old
+// callers omit both. A received snapshot can never authorize an enabled flight.
+bool ReadMissionHeaders(const ros::M_string& headers, std::string* id,
+                        AvoidanceSettings* options, std::string* diagnostic) {
+    const auto task = headers.find("indooruav_task_id");
+    const auto mask = headers.find("indooruav_avoidance_mask");
+    const auto modes = headers.find("indooruav_avoidance_modes");
+    if (task == headers.end() && mask == headers.end() && modes == headers.end()) return true;
+    if (task == headers.end() || mask == headers.end() || mask->second.size() != 3 ||
+        mask->second.find_first_not_of("01") != std::string::npos) {
+        *diagnostic = "incomplete or invalid Core mission snapshot";
+        return false;
+    }
+    try {
+        const auto uuid = boost::uuids::string_generator()(task->second);
+        *id = boost::uuids::to_string(uuid);
+        if (task->second.size() != id->size() || uuid.is_nil() ||
+            task->second[8] != '-' || task->second[13] != '-' ||
+            task->second[18] != '-' || task->second[23] != '-') {
+            throw std::invalid_argument("UUID");
+        }
+    } catch (const std::exception&) {
+        *diagnostic = "invalid Core task UUID";
+        return false;
+    }
+    *options = {mask->second[0] == '1', mask->second[1] == '1', mask->second[2] == '1'};
+    return modes == headers.end() || options->SetModeCode(modes->second, diagnostic);
+}
+
+bool MatchesSnapshot(const AvoidanceSettings& a, const AvoidanceSettings& b) {
+    return a.climb == b.climb && a.roof_cruise == b.roof_cruise && a.descend == b.descend && a.modes == b.modes;
+}
+
+std::string Mask(const AvoidanceSettings& options) {
+    return {options.climb ? '1' : '0', options.roof_cruise ? '1' : '0', options.descend ? '1' : '0'};
+}
+
+std::uint64_t ReadCruiseRun(const ros::M_string& headers) {
+    const auto run = headers.find("indooruav_cruise_run");
+    if (run == headers.end() || run->second.empty() || run->second[0] == '0' ||
+        run->second.find_first_not_of("0123456789") != std::string::npos) return 0;
+    try {
+        return std::stoull(run->second);
+    } catch (const std::out_of_range&) {
+        return 0;
+    }
+}
+
 }  // namespace
 
 // =============================================================================
 // 构造与析构
 // =============================================================================
 
-WaypointTracker::WaypointTracker()
+WaypointTracker::WaypointTracker(std::array<indooruav_avoidance::Strategy*, 3> strategies,
+                                 indooruav_avoidance::Guard* guard,
+                                 CruiseMotionOutput* motion_output)
     : nh_(),
-      pnh_("~") {
+      pnh_("~"),
+      motion_output_(motion_output),
+      avoidance_limits_(indooruav_avoidance::LoadFrameworkLimits(nh_,
+          "/indooruav_waypoint/waypoint_tracker/parameters/avoidance_max_sample_skew_ms",
+          "/indooruav_waypoint/waypoint_tracker/parameters/avoidance_max_qualification_age_ms")),
+      avoidance_framework_(strategies, guard, *this, avoidance_limits_) {
+    ROS_INFO_STREAM("[WaypointTracker] effective avoidance_max_sample_skew_ms="
+        << std::chrono::duration_cast<std::chrono::milliseconds>(avoidance_limits_.sample_skew).count()
+        << " avoidance_max_qualification_age_ms="
+        << std::chrono::duration_cast<std::chrono::milliseconds>(avoidance_limits_.qualification_age).count()
+        << " (init-only; sample source and receipt freshness limits unchanged)");
     LoadParameters(pnh_);
 
     // 加载航点 YAML
@@ -49,6 +115,7 @@ WaypointTracker::WaypointTracker()
     }
 
     SetupRosInterfaces();
+    PublishAvoidanceStatusLocked("inactive");
 
     // 初始化限幅器
     xy_vx_limiter_.SetLimits(config_.xy_limits);
@@ -59,10 +126,13 @@ WaypointTracker::WaypointTracker()
     initialized_ = true;
     state_ = State::IDLE;
 
-    if (config_.autostart && !waypoints_.empty()) {
+    if (config_.autostart) {
         std::lock_guard<std::mutex> lock(mutex_);
-        EnterRunningLocked();
-        ROS_INFO("[WaypointTracker] autostart=true, entered RUNNING state.");
+        if (!waypoints_.empty()) {
+            EnterRunningLocked();
+            BeginCruiseObservation("", {});
+            ROS_INFO("[WaypointTracker] autostart=true, entered RUNNING state.");
+        }
     } else {
         ROS_INFO(
             "[WaypointTracker] Initialized. Waiting for /start service call. "
@@ -73,7 +143,9 @@ WaypointTracker::WaypointTracker()
 
 WaypointTracker::~WaypointTracker() {
     // 析构时尝试发一次零速指令保持安全
-    if (velocity_command_publisher_) {
+    if (protected_owned_) {
+        motion_output_->Hold();
+    } else if (velocity_command_publisher_) {
         PublishZeroVelocityCommand();
     }
 }
@@ -102,6 +174,10 @@ void WaypointTracker::LoadParameters(ros::NodeHandle& pnh) {
     nh_.param<std::string>(p + "topics/status",
                            config_.status_topic,
                            std::string("indooruav_controller/waypoint_tracker/status"));
+
+    nh_.param<bool>(p + "publish_memory_route", config_.publish_memory_route, false);
+    nh_.param<std::string>(p + "topics/avoidance_cloud", config_.avoidance_cloud_topic, "");
+    nh_.param<std::string>(p + "avoidance_route_frame", config_.avoidance_route_frame, "");
 
     // services
     nh_.param<std::string>(p + "services/start",
@@ -333,9 +409,11 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
         return false;
     }
 
+    std::ostringstream contents;
+    contents << ifs.rdbuf();
     YAML::Node root;
     try {
-        root = YAML::Load(ifs);
+        root = YAML::Load(contents.str());
     } catch (const YAML::Exception& e) {
         ROS_ERROR_STREAM("[WaypointTracker] YAML parse error in "
                          << resolved_path << ": " << e.what());
@@ -349,16 +427,24 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
         return false;
     }
 
+    observable_boundaries_ = false;
+    staged_waypoints_.clear();
+    staged_route_error_ = "require exactly one enter_roof_cruise followed by one exit_roof_cruise";
+    ++route_revision_;
+    bool has_transition_field = false;
     waypoints_.clear();
     waypoints_.reserve(root["waypoints"].size());
     try {
         for (std::size_t i = 0; i < root["waypoints"].size(); ++i) {
             const YAML::Node& node = root["waypoints"][i];
             Waypoint wp;
+            wp.source_index = i;
+            has_transition_field = has_transition_field || static_cast<bool>(node["transition"]);
             wp.x_m = node["x"].as<double>();
             wp.y_m = node["y"].as<double>();
             wp.z_m = node["z"].as<double>();
             const double yaw_deg = node["yaw_deg"].as<double>();
+            if (!std::isfinite(yaw_deg)) throw YAML::BadConversion(node["yaw_deg"].Mark());
             wp.yaw_rad = NormalizeAngleRad(DegToRad(yaw_deg));
             wp.stop = node["stop"] ? node["stop"].as<bool>() : false;
             waypoints_.push_back(wp);
@@ -370,6 +456,27 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
         return false;
     }
 
+    if (has_transition_field) {
+        try {
+            const StagedRoute observed = ParseStagedRoute(root);
+            enter_source_index_ = observed.enter;
+            exit_source_index_ = observed.exit;
+            const auto documents = YAML::LoadAll(contents.str());
+            if (documents.size() != 1) throw std::runtime_error("expected exactly one YAML document");
+            observable_boundaries_ = true;
+            // The strict staged route keeps the parsed source ordering and all
+            // task points. Only the all-off copy is filtered below.
+            staged_waypoints_ = waypoints_;
+            int stop_number = 0;
+            for (auto& point : staged_waypoints_) {
+                if (point.stop) point.stop_number = ++stop_number;
+            }
+            staged_route_error_.clear();
+        } catch (const std::exception& e) {
+            staged_route_error_ = e.what();
+            ROS_WARN_STREAM("[WaypointTracker] Staged route unavailable: " << e.what());
+        }
+    }
     if (waypoints_.empty()) {
         ROS_WARN_STREAM("[WaypointTracker] Waypoint list is empty in: "
                         << resolved_path);
@@ -385,13 +492,17 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
 
         // 没有停留点 → 全部为穿越点，不执行跟踪
         if (last_stop < 0) {
+            if (observable_boundaries_) {
+                ROS_WARN("[WaypointTracker] Stage observation unavailable: legacy no-stop route is empty.");
+                observable_boundaries_ = false;
+            }
             ROS_WARN("[WaypointTracker] No stop waypoint found. All waypoints are pass-through, nothing to track.");
             waypoints_.clear();
             return true;
         }
 
         // 截掉第一个停留点之前的穿越点（对称于后端的 resize）
-        if (first_stop > 0) {
+        if (!observable_boundaries_ && first_stop > 0) {
             waypoints_.erase(waypoints_.begin(), waypoints_.begin() + first_stop);
             last_stop -= first_stop;
             ROS_INFO("[WaypointTracker] Trimmed %d pass-through waypoints before first stop.",
@@ -400,7 +511,7 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
         }
 
         // 截掉最后一个停留点之后的穿越点
-        if (last_stop + 1 < static_cast<int>(waypoints_.size())) {
+        if (!observable_boundaries_ && last_stop + 1 < static_cast<int>(waypoints_.size())) {
             const std::size_t removed = waypoints_.size() - (last_stop + 1);
             waypoints_.resize(last_stop + 1);
             ROS_INFO("[WaypointTracker] Trimmed %zu pass-through waypoints after last stop.",
@@ -412,7 +523,11 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
         std::vector<Waypoint> filtered;
         filtered.reserve(waypoints_.size());
         for (const auto& wp : waypoints_) {
-            if (wp.stop) {
+            const bool stage_geometry = observable_boundaries_ &&
+                (wp.source_index == waypoints_.front().source_index ||
+                 wp.source_index == enter_source_index_ || wp.source_index == exit_source_index_ ||
+                 wp.source_index == waypoints_.back().source_index);
+            if (wp.stop || stage_geometry) {
                 filtered.push_back(wp);
                 continue;
             }
@@ -460,7 +575,7 @@ bool WaypointTracker::LoadWaypointsFromYaml() {
 void WaypointTracker::SetupRosInterfaces() {
     odometry_subscriber_ = nh_.subscribe(
         config_.current_odometry_topic, 20,
-        &WaypointTracker::OdometryCallback, this);
+        &WaypointTracker::OdometryEvent, this);
 
     velocity_command_publisher_ =
         nh_.advertise<geometry_msgs::Twist>(config_.velocity_command_topic, 5, false);
@@ -471,6 +586,12 @@ void WaypointTracker::SetupRosInterfaces() {
     status_publisher_ =
         nh_.advertise<std_msgs::String>(config_.status_topic, 5, false);
 
+    avoidance_status_publisher_ = nh_.advertise<std_msgs::String>(
+        "/indooruav_controller/waypoint_tracker/avoidance_status", 1, true);
+    if(config_.publish_memory_route)memory_route_publisher_=nh_.advertise<indooruav_avoidance::RouteProgress>(
+        "/indooruav_controller/waypoint_tracker/route_progress",1,false);
+    cruise_stage_publisher_ = nh_.advertise<indooruav_msgs::CruiseStage>(
+        "/indooruav_controller/waypoint_tracker/cruise_stage", 10, false);
     start_service_ = nh_.advertiseService(
         config_.start_service_name,
         &WaypointTracker::StartServiceCallback, this);
@@ -509,31 +630,282 @@ void WaypointTracker::SetupRosInterfaces() {
 
 void WaypointTracker::OdometryCallback(const nav_msgs::Odometry::ConstPtr& msg) {
     std::lock_guard<std::mutex> lock(mutex_);
+    IngestOdometryLocked(msg, false, "", {});
+}
+void WaypointTracker::OdometryEvent(const ros::MessageEvent<nav_msgs::Odometry const>& event) {
+    // Message, connection identity, original receipt and publish decision share
+    // the Tracker lock; another callback cannot attach its peer to this input.
+    const auto received = indooruav_avoidance::Clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto header=event.getConnectionHeaderPtr();
+    const auto peer=event.getPublisherName();
+    const bool trusted=header&&peer.size()>1&&peer.front()=='/'&&
+        peer.find_first_of(std::string{char(32),char(9),char(13),char(10)})==std::string::npos;
+    memory_input_received_=received;
+    IngestOdometryLocked(event.getMessage(), trusted, peer, header?*header:ros::M_string{});
+}
+void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& msg,
+                                          bool trusted_event,const std::string& publisher,
+                                          const ros::M_string& connection) {
+    memory_input_trusted_=trusted_event;
+    if(!trusted_event){memory_initial_disabled_=true;memory_initial_pending_=false;}
+    else {
+        const auto uid=msg->header.stamp.toNSec();
+        if(memory_initial_peer_.empty()){
+            memory_initial_peer_=publisher;memory_initial_connection_=connection;
+            memory_initial_frame_=msg->header.frame_id;memory_initial_child_=msg->child_frame_id;
+        }else if(publisher!=memory_initial_peer_||connection!=memory_initial_connection_||
+                 msg->header.frame_id!=memory_initial_frame_||msg->child_frame_id!=memory_initial_child_){
+            memory_initial_disabled_=true;memory_initial_pending_=false;
+        }
+        if(!uid||(memory_initial_pose_high_&&uid<=memory_initial_pose_high_)){
+            memory_initial_disabled_=true;memory_initial_pending_=false;
+        }
+        memory_initial_pose_high_=std::max(memory_initial_pose_high_,uid);
+    }
+    if (avoidance_input_) avoidance_input_->ObserveOdometry(msg);
     latest_odometry_ = *msg;
     latest_odometry_stamp_ = ros::Time::now();
     has_odometry_ = true;
     stale_zero_command_sent_ = false;
+    PublishMemoryRouteLocked();
 }
 
 // =============================================================================
 // 服务回调
 // =============================================================================
 
-bool WaypointTracker::StartServiceCallback(std_srvs::Empty::Request& req,
-                                           std_srvs::Empty::Response& res) {
-    (void)req;
-    (void)res;
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!initialized_ || waypoints_.empty()) {
-        ROS_WARN("[WaypointTracker] Start rejected: not initialized or no waypoints.");
+bool WaypointTracker::CheckCruiseRequest(const std::string& task_id, const AvoidanceSettings& options,
+                                         std::string* diagnostic) const {
+    if (!options.any()) {
+        *diagnostic = "legacy cruise; all avoidance stages disabled";
         return true;
+    }
+
+    std::string route_error;
+    const bool compatible = CompatibleStagedRoute(options, &route_error);
+    if (!motion_output_ || !motion_output_->Ready(task_id) ||
+        (options.climb && !avoidance_framework_.HasDependencies(indooruav_avoidance::Stage::Ascent)) ||
+        (options.roof_cruise && !avoidance_framework_.HasDependencies(indooruav_avoidance::Stage::RoofCruise)) ||
+        (options.descend && !avoidance_framework_.HasDependencies(indooruav_avoidance::Stage::Descent))) {
+        *diagnostic = "avoidance not ready: stage strategy, trusted evidence or protected motion output unavailable";
+        if (!compatible) *diagnostic += "; staged route rejected: " + route_error;
+        return false;
+    }
+    if (task_id.empty()) {
+        *diagnostic = "avoidance not ready: a Core Cruise task snapshot is required";
+        return false;
+    }
+    if (!compatible) {
+        *diagnostic = "avoidance not ready: staged route rejected: " + route_error;
+        return false;
+    }
+    if (config_.avoidance_route_frame.empty() || config_.avoidance_cloud_topic.empty()) {
+        *diagnostic = "avoidance not ready: configure route frame and PointCloud2 input";
+        return false;
+    }
+    *diagnostic = "avoidance interfaces available; runtime evidence and control authorization required; stage_modes=" + options.ModeCode();
+    return true;
+}
+
+void WaypointTracker::BuildMemoryRouteLocked() {
+    if(!config_.publish_memory_route)return;
+    ++memory_path_version_;
+    memory_path_.poses.clear();memory_path_.header.frame_id=latest_odometry_.header.frame_id;
+    geometry_msgs::PoseStamped start;start.pose=latest_odometry_.pose.pose;memory_path_.poses.push_back(start);
+    const auto& route=ActiveRoute();memory_return_start_=current_index_;
+    const auto add=[&](const Waypoint& point){
+        geometry_msgs::PoseStamped p;p.pose.position.x=point.x_m;p.pose.position.y=point.y_m;p.pose.position.z=point.z_m;
+        p.pose.orientation.z=std::sin(point.yaw_rad*.5);p.pose.orientation.w=std::cos(point.yaw_rad*.5);
+        memory_path_.poses.push_back(p);
+    };
+    if(reverse_) {for(std::size_t i=current_index_+1;i>0;--i)add(route[i-1]);}
+    else for(const auto& point:route)add(point);
+}
+void WaypointTracker::PublishMemoryRouteLocked() {
+    if(!config_.publish_memory_route)return;
+    const auto publication_now=ros::Time::now();
+    const bool current_active=has_odometry_&&!task_id_.empty()&&
+        (state_==State::RUNNING||state_==State::RETURNING||state_==State::RETURN_ALIGN||state_==State::PAUSED);
+    const auto& pose=latest_odometry_.pose.pose;const auto& velocity=latest_odometry_.twist.twist;
+    const double norm=pose.orientation.x*pose.orientation.x+pose.orientation.y*pose.orientation.y+
+        pose.orientation.z*pose.orientation.z+pose.orientation.w*pose.orientation.w;
+    const bool source_good=!latest_odometry_.header.stamp.isZero()&&!latest_odometry_.header.frame_id.empty()&&
+        !latest_odometry_.child_frame_id.empty()&&std::isfinite(pose.position.x)&&std::isfinite(pose.position.y)&&std::isfinite(pose.position.z)&&
+        std::isfinite(norm)&&std::abs(norm-1)<=.01&&std::isfinite(velocity.linear.x)&&std::isfinite(velocity.linear.y)&&std::isfinite(velocity.linear.z)&&
+        std::isfinite(velocity.angular.x)&&std::isfinite(velocity.angular.y)&&std::isfinite(velocity.angular.z);
+    const bool revoke_intent=memory_last_publication_resume_&&!resume_requested_;
+    const auto steady_now=indooruav_avoidance::Clock::now();
+    const bool rollback=publication_now<memory_last_publication_stamp_;
+    const bool original_source_fresh=source_good&&memory_input_received_!=indooruav_avoidance::TimePoint{}&&steady_now>=memory_input_received_&&
+        std::chrono::duration<double>(steady_now-memory_input_received_).count()<=config_.odometry_timeout_s;
+    if(!source_good||rollback||(memory_initial_pending_&&steady_now>=memory_initial_deadline_)){
+        memory_initial_disabled_=true;memory_initial_pending_=false;
+    }
+    if(current_active){memory_ever_active_=true;memory_initial_pending_=false;}
+    const bool initial_idle=!memory_ever_active_&&!memory_initial_disabled_&&memory_input_trusted_&&
+        task_id_.empty()&&tracking_run_==0&&memory_path_version_==0&&!current_active&&
+        memory_last_publication_task_.empty()&&!memory_last_publication_active_&&
+        memory_last_publication_good_&&original_source_fresh&&!revoke_intent&&
+        latest_odometry_.header.frame_id==memory_last_publication_frame_&&latest_odometry_.child_frame_id==memory_last_publication_child_;
+    if(initial_idle&&!publication_now.isZero()&&publication_now==memory_last_publication_stamp_){
+        if(!memory_initial_pending_){
+            memory_initial_pending_=true;
+            memory_initial_deadline_=memory_input_received_+std::chrono::duration_cast<indooruav_avoidance::Clock::duration>(
+                std::chrono::duration<double>(config_.odometry_timeout_s));
+        }
+        return;
+    }
+    memory_initial_pending_=false;
+
+    // Only a same-task positive heartbeat can wait for the next actual ROS tick.
+    // No message or source measurement is retained/re-stamped here: the next
+    // invocation rebuilds CURRENT scope, intent, source stamp and expiry inputs.
+    // Stop, task replacement and rollback are emitted immediately and preserve
+    // their original clock so the existing consumer can revoke/fail closed.
+    if(!publication_now.isZero()&&publication_now==memory_last_publication_stamp_&&
+       task_id_==memory_last_publication_task_&&current_active&&memory_last_publication_active_&&
+       source_good&&memory_last_publication_good_&&!revoke_intent&&
+       latest_odometry_.header.frame_id==memory_last_publication_frame_&&latest_odometry_.child_frame_id==memory_last_publication_child_)return;
+    indooruav_avoidance::RouteProgress msg;msg.header.stamp=publication_now;msg.header.seq=++memory_sequence_;
+    msg.task_id=task_id_;msg.run_revision=tracking_run_;msg.route_revision=route_revision_;msg.path_version=memory_path_version_;
+    msg.cruise_stage=static_cast<unsigned>(cruise_progress_.stage());msg.resume_requested=resume_requested_;msg.rotating_to_target=phase_==Phase::PHASE_ROTATE;
+    msg.reverse=reverse_;msg.policy_modes=task_avoidance_.ModeCode();msg.odometry=latest_odometry_;msg.effective_path=memory_path_;
+    msg.active=has_odometry_&&!task_id_.empty()&&(state_==State::RUNNING||state_==State::RETURNING||state_==State::RETURN_ALIGN||state_==State::PAUSED);
+    msg.segment_index=reverse_&&current_index_<=memory_return_start_?memory_return_start_-current_index_:current_index_;
+    const auto& route=ActiveRoute();if(current_index_<route.size())msg.source_index=route[current_index_].source_index;
+    if(msg.segment_index+1>=memory_path_.poses.size())msg.active=false;
+    memory_last_publication_stamp_=msg.header.stamp;memory_last_publication_task_=msg.task_id;memory_last_publication_active_=msg.active;memory_last_publication_resume_=msg.resume_requested;memory_last_publication_good_=source_good;memory_last_publication_frame_=latest_odometry_.header.frame_id;memory_last_publication_child_=latest_odometry_.child_frame_id;
+    memory_route_publisher_.publish(msg);
+}
+
+void WaypointTracker::PublishCruiseStageLocked() {
+    PublishMemoryRouteLocked();
+    if (task_id_.empty()) return;
+    indooruav_msgs::CruiseStage message;
+    message.header.stamp = ros::Time::now();
+    message.task_id = task_id_;
+    const bool running = state_ == State::RUNNING;
+    message.stage = RouteStageName(running ? cruise_progress_.stage() : RouteStage::None);
+    message.avoidance_enabled = running && cruise_progress_.enabled();
+    const auto stage = cruise_progress_.stage();
+    message.avoidance_mode = indooruav_avoidance::PolicyModeName(!running ? PolicyMode::Off :
+        stage == RouteStage::Ascent ? task_avoidance_.modes[0] :
+        stage == RouteStage::RoofCruise ? task_avoidance_.modes[1] :
+        stage == RouteStage::Descent ? task_avoidance_.modes[2] : PolicyMode::Off);
+    cruise_stage_publisher_.publish(message);
+}
+
+void WaypointTracker::BeginCruiseObservation(const std::string& task_id, const AvoidanceSettings& options) {
+    ResetCompletionNotificationsLocked();
+    ResetAvoidanceExecutionLocked();
+    if (task_id_ != task_id) RetireTaskLocked();
+    core_task_ = !task_id.empty();
+    task_id_ = core_task_ ? task_id : boost::uuids::to_string(boost::uuids::random_generator()());
+    SetTaskRouteLocked(options);
+    BuildMemoryRouteLocked();
+    cruise_progress_.End();
+    if (options.any() || observable_boundaries_) {
+        cruise_progress_.Begin(enter_source_index_, exit_source_index_, options);
+    }
+    PublishCruiseStageLocked();
+    if (options.any()) PublishAvoidanceStatusLocked("awaiting_input");
+}
+
+void WaypointTracker::EndCruiseObservation() {
+    if (task_avoidance_.any()) {
+        RequestProtectedHoldLocked();
+        ResetAvoidanceExecutionLocked();
+        avoidance_input_.reset();
+    }
+    cruise_progress_.End();
+    if (task_avoidance_.any()) PublishAvoidanceStatusLocked("inactive");
+    PublishCruiseStageLocked();
+}
+
+void WaypointTracker::RetireTaskLocked() {
+    if (core_task_) retired_core_tasks_.insert(task_id_);
+    task_id_.clear();
+    core_task_ = false;
+    core_run_ = 0;
+    task_avoidance_ = {};
+    mission_waypoints_.clear();
+}
+
+void WaypointTracker::ResetCompletionNotificationsLocked() {
+    ++tracking_run_;
+    cruise_complete_timer_.stop();
+    cruise_complete_pending_ = false;
+    cruise_complete_retry_count_ = 0;
+    return_complete_timer_.stop();
+    return_complete_pending_ = false;
+    return_complete_retry_count_ = 0;
+}
+
+bool WaypointTracker::StartServiceCallback(
+    ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    AvoidanceSettings options;
+    std::string id, diagnostic;
+    if (!ReadMissionHeaders(event.getConnectionHeader(), &id, &options, &diagnostic)) {
+        ROS_ERROR_STREAM("[WaypointTracker] Start rejected: " << diagnostic);
+        return false;
+    }
+    const bool active = state_ == State::RUNNING || state_ == State::RETURNING ||
+                        state_ == State::RETURN_ALIGN || state_ == State::PAUSED;
+    const bool completed = state_ == State::FINISHED || state_ == State::RETURN_FINISHED;
+    if (!id.empty()) {
+        if (retired_core_tasks_.count(id) || (completed && id == task_id_)) {
+            ROS_ERROR("[WaypointTracker] Start rejected: the Core task has ended.");
+            return false;
+        }
+        if (core_task_ && !completed && id != task_id_) {
+            ROS_ERROR("[WaypointTracker] Start rejected: a different Core task is already assigned.");
+            return false;
+        }
+    }
+    const auto core_run = options.any() ? ReadCruiseRun(event.getConnectionHeader()) : 0;
+    if (task_avoidance_.any() && !completed) {
+        const bool matching_run = active ? core_run == core_run_ : core_run > core_run_;
+        if (id != task_id_ || !MatchesSnapshot(options, task_avoidance_) || !matching_run) {
+            ROS_ERROR("[WaypointTracker] Start rejected: avoidance task snapshot or run does not match.");
+            return false;
+        }
+    } else if (active && options.any()) {
+        ROS_ERROR("[WaypointTracker] Start rejected: cannot enable avoidance mid-run.");
+        return false;
+    }
+    if (options.any() && !core_run) {
+        ROS_ERROR("[WaypointTracker] Start rejected: enabled Cruise requires a run identity.");
+        return false;
+    }
+    if (!active && protected_owned_ && !ReleaseProtectedLocked()) {
+        ROS_ERROR("[WaypointTracker] Start rejected: protected control handoff pending.");
+        return false;
+    }
+
+    if (!CheckCruiseRequest(id, options, &diagnostic)) {
+        ROS_ERROR_STREAM("[WaypointTracker] Start rejected: " << diagnostic);
+        return false;
+    }
+
+    if (!initialized_ || (options.any() ? staged_waypoints_.empty() : waypoints_.empty())) {
+        ROS_WARN("[WaypointTracker] Start rejected: not initialized or no waypoints.");
+        return false;
     }
 
     if (!has_odometry_) {
         ROS_WARN("[WaypointTracker] Start rejected: no odometry received yet on %s",
                  config_.current_odometry_topic.c_str());
-        return true;
+        return false;
+    }
+
+    if (active && !core_task_ && !id.empty()) {
+        // Preserve the old no-op/resume behavior when Core calls an already
+        // active standalone Tracker. Pair the observation without moving its cursor.
+        task_id_ = id;
+        core_task_ = true;
+        PublishCruiseStageLocked();
     }
 
     switch (state_) {
@@ -543,7 +915,15 @@ bool WaypointTracker::StartServiceCallback(std_srvs::Empty::Request& req,
         case State::RETURNING:
             ROS_INFO("[WaypointTracker] Already RETURNING, no change.");
             return true;
+        case State::RETURN_ALIGN:
+            ROS_INFO("[WaypointTracker] Already RETURN_ALIGN, keeping its yaw target.");
+            return true;
         case State::PAUSED:
+            if (return_align_pending_) {
+                ResumeReturnAlignLocked();
+                PublishCruiseStageLocked();
+                return true;
+            }
             // 暂停时保留了方向：从返航暂停恢复必须回到 RETURNING，而不是从头开始巡航
             if (reverse_) {
                 state_ = State::RETURNING;
@@ -554,20 +934,29 @@ bool WaypointTracker::StartServiceCallback(std_srvs::Empty::Request& req,
                                 << current_index_);
             } else {
                 EnterRunningLocked();
+                if (task_avoidance_.any() &&
+                    execution_progress_.mode == indooruav_avoidance::Mode::Suspended) {
+                    resume_requested_ = true;
+                }
                 ROS_INFO_STREAM("[WaypointTracker] Resumed from PAUSED at index "
                                 << current_index_);
             }
+            PublishCruiseStageLocked();
             return true;
         case State::FINISHED:
         case State::RETURN_FINISHED:
             current_index_ = 0;
             EnterRunningLocked();
+            BeginCruiseObservation(id, options);
+            core_run_ = core_run;
             ROS_INFO("[WaypointTracker] Restarted from index 0 (was finished).");
             return true;
         case State::IDLE:
         default:
             current_index_ = 0;
             EnterRunningLocked();
+            BeginCruiseObservation(id, options);
+            core_run_ = core_run;
             ROS_INFO("[WaypointTracker] Started from index 0.");
             return true;
     }
@@ -581,7 +970,7 @@ bool WaypointTracker::PauseServiceCallback(std_srvs::Empty::Request& req,
 
     if (!initialized_) {
         ROS_WARN("[WaypointTracker] Pause rejected: not initialized.");
-        return true;
+        return false;
     }
 
     if (state_ == State::PAUSED) {
@@ -589,10 +978,10 @@ bool WaypointTracker::PauseServiceCallback(std_srvs::Empty::Request& req,
         return true;
     }
 
-    if (state_ != State::RUNNING && state_ != State::RETURNING) {
-        ROS_WARN("[WaypointTracker] Pause rejected: state=%s (only RUNNING/RETURNING can pause).",
+    if (state_ != State::RUNNING && state_ != State::RETURNING && state_ != State::RETURN_ALIGN) {
+        ROS_WARN("[WaypointTracker] Pause rejected: state=%s (only RUNNING/RETURNING/RETURN_ALIGN can pause).",
                  StateName());
-        return true;
+        return false;
     }
 
     EnterPausedLocked();
@@ -601,20 +990,34 @@ bool WaypointTracker::PauseServiceCallback(std_srvs::Empty::Request& req,
     return true;
 }
 
-bool WaypointTracker::StopServiceCallback(std_srvs::Empty::Request& req,
-                                          std_srvs::Empty::Response& res) {
-    (void)req;
-    (void)res;
+bool WaypointTracker::StopServiceCallback(
+    ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event) {
     std::lock_guard<std::mutex> lock(mutex_);
+    AvoidanceSettings options;
+    std::string id, diagnostic;
+    if (!ReadMissionHeaders(event.getConnectionHeader(), &id, &options, &diagnostic)) {
+        ROS_ERROR_STREAM("[WaypointTracker] Stop rejected: " << diagnostic);
+        return false;
+    }
+    // Core's DataCollection action stops the tracker but keeps the task alive
+    // so the subsequent start can restart index zero with the same snapshot.
+    const bool preserve_core_task = !id.empty();
+    if (preserve_core_task &&
+        ((core_task_ && (id != task_id_ || !MatchesSnapshot(options, task_avoidance_) ||
+           (options.any() && ReadCruiseRun(event.getConnectionHeader()) != core_run_))) ||
+         (!core_task_ && options.any()) || retired_core_tasks_.count(id))) {
+        ROS_ERROR("[WaypointTracker] Stop rejected: Core task snapshot does not match.");
+        return false;
+    }
 
     if (!initialized_) {
         ROS_WARN("[WaypointTracker] Stop rejected: not initialized.");
         return true;
     }
 
-    EnterIdleLocked();
-    current_index_ = 0;
-    reverse_ = false;
+    // If an earlier start found no odometry, there may be no paired task yet.
+    // A valid DataCollection stop still has the legacy effect of stopping.
+    EnterIdleLocked(preserve_core_task && core_task_);
     ROS_INFO("[WaypointTracker] Stopped and reset to index 0.");
     return true;
 }
@@ -629,13 +1032,18 @@ bool WaypointTracker::ReturnServiceCallback(std_srvs::Empty::Request& req,
     (void)res;
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (!initialized_ || waypoints_.empty()) {
-        ROS_WARN("[WaypointTracker] Return rejected: not initialized or no waypoints.");
-        return true;
+    if (task_avoidance_.any() || protected_owned_) {
+        ROS_WARN("[WaypointTracker] Return rejected: avoidance task still owns the route.");
+        return false;
     }
 
-    if (state_ == State::RETURNING) {
-        ROS_INFO("[WaypointTracker] Already RETURNING.");
+    if (!initialized_ || waypoints_.empty()) {
+        ROS_WARN("[WaypointTracker] Return rejected: not initialized or no waypoints.");
+        return false;
+    }
+
+    if (state_ == State::RETURNING || state_ == State::RETURN_ALIGN) {
+        ROS_INFO("[WaypointTracker] Already returning; keeping its current target.");
         return true;
     }
 
@@ -643,9 +1051,14 @@ bool WaypointTracker::ReturnServiceCallback(std_srvs::Empty::Request& req,
         ROS_WARN("[WaypointTracker] Return rejected: state=%s. 必须在暂停状态返航"
                  "（飞行中不允许直接返航）；若飞行已结束请先 pause 或 stop。",
                  StateName());
-        return true;
+        return false;
     }
 
+    if (return_align_pending_) {
+        ResumeReturnAlignLocked();
+        PublishCruiseStageLocked();
+        return true;
+    }
     EnterReturningLocked();
     ROS_INFO("[WaypointTracker] RETURNING started at index %zu/%zu.",
              current_index_, waypoints_.size());
@@ -656,7 +1069,13 @@ bool WaypointTracker::ReturnServiceCallback(std_srvs::Empty::Request& req,
 // 状态机内部转换（locked 版本，调用方需持有 mutex_）
 // =============================================================================
 
-void WaypointTracker::EnterIdleLocked() {
+void WaypointTracker::EnterIdleLocked(bool preserve_core_task) {
+    return_align_pending_ = false;
+    return_align_target_yaw_ = 0.0;
+    EndCruiseObservation();
+    ResetCompletionNotificationsLocked();
+    if (!preserve_core_task) RetireTaskLocked();
+    current_index_ = 0;
     state_ = State::IDLE;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
@@ -666,6 +1085,8 @@ void WaypointTracker::EnterIdleLocked() {
 }
 
 void WaypointTracker::EnterRunningLocked() {
+    return_align_pending_ = false;
+    return_align_target_yaw_ = 0.0;
     state_ = State::RUNNING;
     reverse_ = false;
     // 每次进入 RUNNING 都从当前航点的“原地旋转”阶段开始；
@@ -678,6 +1099,8 @@ void WaypointTracker::EnterRunningLocked() {
 
 void WaypointTracker::EnterPausedLocked() {
     state_ = State::PAUSED;
+    SuspendAvoidanceLocked();
+    PublishCruiseStageLocked();
     // reverse_ 刻意不清零：暂停只是冻结，方向要留到 resume 时使用
     phase_ = Phase::PHASE_ROTATE;
     yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
@@ -686,6 +1109,9 @@ void WaypointTracker::EnterPausedLocked() {
 }
 
 void WaypointTracker::EnterFinishedLocked() {
+    return_align_pending_ = false;
+    return_align_target_yaw_ = 0.0;
+    EndCruiseObservation();
     state_ = State::FINISHED;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
@@ -699,9 +1125,12 @@ void WaypointTracker::EnterFinishedLocked() {
 // 之所以回退一个，是因为 current_index_ 表示"正在飞往的目标"，
 // 返航的第一步应当回到"上一个已经离开的航点"。
 void WaypointTracker::EnterReturningLocked() {
+    return_align_pending_ = false;
+    return_align_target_yaw_ = 0.0;
+    EndCruiseObservation();
+    ResetCompletionNotificationsLocked();
     if (waypoints_.empty()) {
-        state_ = State::IDLE;
-        reverse_ = false;
+        EnterIdleLocked();
         return;
     }
 
@@ -717,6 +1146,7 @@ void WaypointTracker::EnterReturningLocked() {
     if (current_index_ >= waypoints_.size()) {
         current_index_ = waypoints_.size() - 1;
     }
+    BuildMemoryRouteLocked();
 }
 
 // 返航到达第一个停留点（index 0）后、进入 RETURN_FINISHED 之前的“降落前对准”：
@@ -739,18 +1169,8 @@ bool WaypointTracker::EnterReturnAlignLocked() {
                                 : waypoints_.front().yaw_rad;
     return_align_target_yaw_ = NormalizeAngleRad(base_yaw + extra_rad);
 
-    state_ = State::RETURN_ALIGN;
-    phase_ = Phase::PHASE_ROTATE;
-    // reverse_ 保持 true：RETURN_ALIGN 只做原地旋转，不参与追踪判定
-    // 对准阶段可用独立（更快）的 yaw 角速度上限；离开本状态时由各 Enter*Locked 恢复
-    if (config_.return_align_yaw_speed_radps >
-        config_.yaw_limits.v_max + 1e-9) {
-        SmoothVelocityLimiter::Limits align_limits = config_.yaw_limits;
-        align_limits.v_max = config_.return_align_yaw_speed_radps;
-        yaw_limiter_.SetLimits(align_limits);
-    }
-    ResetLimiters();
-    // 刻意不重置 last_control_time_：保持 dt 连续，限幅器从 0 平滑起步
+    return_align_pending_ = true;
+    ResumeReturnAlignLocked();
 
     ROS_INFO("[WaypointTracker] Return reached first waypoint (index 0). "
              "Rotating %.1f deg in place for landing alignment "
@@ -765,7 +1185,23 @@ bool WaypointTracker::EnterReturnAlignLocked() {
     return true;
 }
 
+// Resume the existing absolute yaw goal; never derive a new 180-degree turn
+// from the intermediate pose. The pause path has already reset the tick clock.
+void WaypointTracker::ResumeReturnAlignLocked() {
+    state_ = State::RETURN_ALIGN;
+    phase_ = Phase::PHASE_ROTATE;
+    reverse_ = true;
+    auto limits = config_.yaw_limits;
+    if (config_.return_align_yaw_speed_radps > limits.v_max + 1e-9) {
+        limits.v_max = config_.return_align_yaw_speed_radps;
+    }
+    yaw_limiter_.SetLimits(limits);
+    ResetLimiters();
+}
+
 void WaypointTracker::EnterReturnFinishedLocked() {
+    return_align_pending_ = false;
+    return_align_target_yaw_ = 0.0;
     state_ = State::RETURN_FINISHED;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
@@ -823,103 +1259,55 @@ void WaypointTracker::ControlTimerCallback(const ros::TimerEvent& event) {
 }
 
 void WaypointTracker::CruiseCompleteTimerCallback(const ros::TimerEvent&) {
-    // [锁外] 等待服务就绪 + 调用，避免阻塞其他回调
-    if (!cruise_complete_client_.waitForExistence(ros::Duration(2.0))) {
-        ++cruise_complete_retry_count_;
-        if (cruise_complete_retry_count_ >= kMaxCruiseCompleteRetries) {
-            ROS_ERROR("[WaypointTracker] cruise_complete service unavailable after %d retries, giving up.",
-                      cruise_complete_retry_count_);
-            cruise_complete_retry_count_ = 0;
-            // 仍然重置 tracker 状态，避免节点卡死
-            std::lock_guard<std::mutex> lock(mutex_);
-            EnterIdleLocked();
-            current_index_ = 0;
-            return;
-        }
-        ROS_WARN_THROTTLE(1.0,
-            "[WaypointTracker] cruise_complete service not available, retry %d/%d...",
-            cruise_complete_retry_count_, kMaxCruiseCompleteRetries);
-        cruise_complete_pending_ = true;  // 触发下一个 tick 重试
-        return;
-    }
-
-    std_srvs::Empty srv;
-    if (!cruise_complete_client_.call(srv)) {
-        ++cruise_complete_retry_count_;
-        if (cruise_complete_retry_count_ >= kMaxCruiseCompleteRetries) {
-            ROS_ERROR("[WaypointTracker] cruise_complete service call failed after %d retries, giving up.",
-                      cruise_complete_retry_count_);
-            cruise_complete_retry_count_ = 0;
-            std::lock_guard<std::mutex> lock(mutex_);
-            EnterIdleLocked();
-            current_index_ = 0;
-            return;
-        }
-        ROS_WARN_THROTTLE(1.0,
-            "[WaypointTracker] cruise_complete service call failed, retry %d/%d...",
-            cruise_complete_retry_count_, kMaxCruiseCompleteRetries);
-        cruise_complete_pending_ = true;  // 触发下一个 tick 重试
-        return;
-    }
-
-    // [锁内] 服务调用成功，重置 tracker 状态
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        EnterIdleLocked();
-        current_index_ = 0;
-        ROS_INFO("[WaypointTracker] Called cruise_complete event service successfully. Self-reset to IDLE.");
-    }
-    cruise_complete_retry_count_ = 0;
+    NotifyCompletion(State::FINISHED, cruise_complete_client_, "cruise_complete",
+                     kMaxCruiseCompleteRetries, cruise_complete_retry_count_, cruise_complete_pending_);
 }
 
-// 返航完成通知：与 CruiseCompleteTimerCallback 结构一致（延迟通知 + 重试 + 自复位）
 void WaypointTracker::ReturnCompleteTimerCallback(const ros::TimerEvent&) {
-    // [锁外] 等待服务就绪 + 调用，避免阻塞其他回调
-    if (!return_complete_client_.waitForExistence(ros::Duration(2.0))) {
-        ++return_complete_retry_count_;
-        if (return_complete_retry_count_ >= kMaxReturnCompleteRetries) {
-            ROS_ERROR("[WaypointTracker] return_complete service unavailable after %d retries, giving up.",
-                      return_complete_retry_count_);
-            return_complete_retry_count_ = 0;
-            std::lock_guard<std::mutex> lock(mutex_);
-            EnterIdleLocked();
-            current_index_ = 0;
-            return;
-        }
-        ROS_WARN_THROTTLE(1.0,
-            "[WaypointTracker] return_complete service not available, retry %d/%d...",
-            return_complete_retry_count_, kMaxReturnCompleteRetries);
-        return_complete_pending_ = true;  // 触发下一个 tick 重试
-        return;
-    }
+    NotifyCompletion(State::RETURN_FINISHED, return_complete_client_, "return_complete",
+                     kMaxReturnCompleteRetries, return_complete_retry_count_, return_complete_pending_);
+}
 
-    std_srvs::Empty srv;
-    if (!return_complete_client_.call(srv)) {
-        ++return_complete_retry_count_;
-        if (return_complete_retry_count_ >= kMaxReturnCompleteRetries) {
-            ROS_ERROR("[WaypointTracker] return_complete service call failed after %d retries, giving up.",
-                      return_complete_retry_count_);
-            return_complete_retry_count_ = 0;
-            std::lock_guard<std::mutex> lock(mutex_);
-            EnterIdleLocked();
-            current_index_ = 0;
-            return;
-        }
-        ROS_WARN_THROTTLE(1.0,
-            "[WaypointTracker] return_complete service call failed, retry %d/%d...",
-            return_complete_retry_count_, kMaxReturnCompleteRetries);
-        return_complete_pending_ = true;
-        return;
-    }
-
-    // [锁内] 服务调用成功，复位到 IDLE（后续 Land 由状态机负责）
+void WaypointTracker::NotifyCompletion(State completed_state, ros::ServiceClient& client, const char* service,
+                                       int max_retries, int& retries, std::atomic<bool>& pending) {
+    std::size_t run;
+    ros::M_string headers;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        EnterIdleLocked();
-        current_index_ = 0;
-        ROS_INFO("[WaypointTracker] Called return_complete event service successfully. Self-reset to IDLE.");
+        if (state_ != completed_state) return;
+        run = tracking_run_;
+        if (task_avoidance_.any()) {
+            headers = {{"indooruav_task_id", task_id_}, {"indooruav_avoidance_mask", Mask(task_avoidance_)},
+                {"indooruav_avoidance_modes", task_avoidance_.ModeCode()},
+                       {"indooruav_cruise_run", std::to_string(core_run_)}};
+        }
     }
-    return_complete_retry_count_ = 0;
+    const auto& topic = completed_state == State::FINISHED ? config_.cruise_complete_service_name :
+                                                            config_.return_complete_service_name;
+    auto completion = headers.empty() ? client : nh_.serviceClient<std_srvs::Empty>(topic, false, headers);
+
+    // The node uses ros::spin(). Do not hold the state mutex while waiting
+    // for Core to process the completion event.
+    const bool available = completion.waitForExistence(ros::Duration(2.0));
+    std_srvs::Empty request;
+    const bool success = available && completion.call(request);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ != completed_state || run != tracking_run_) return;
+    if (success) {
+        ROS_INFO("[WaypointTracker] Called %s event successfully. Self-reset to IDLE.", service);
+    } else {
+        ++retries;
+        if (retries < max_retries) {
+            ROS_WARN_THROTTLE(1.0, "[WaypointTracker] %s service %s, retry %d/%d.",
+                              service, available ? "call failed" : "unavailable", retries, max_retries);
+            pending = true;
+            return;
+        }
+        ROS_ERROR("[WaypointTracker] %s service %s after %d retries, giving up.",
+                  service, available ? "call failed" : "unavailable", retries);
+    }
+    EnterIdleLocked();
 }
 
 void WaypointTracker::RunControlStep(const ros::Time& now) {
@@ -938,6 +1326,11 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
         // 返航末段降落对准：只做原地 yaw 旋转，不追踪位置
         const bool aligning = (state_ == State::RETURN_ALIGN);
         const bool reverse = (state_ == State::RETURNING);
+        const auto& route = ActiveRoute();
+        const auto step = tracking ? SelectExecutionStepLocked(now) : ExecutionStep::Legacy;
+        const bool temporary = step == ExecutionStep::Temporary;
+        const bool handoff = step == ExecutionStep::FinalHandoff;
+        const bool protected_step = step == ExecutionStep::Original || temporary || handoff;
         // 保持成员与当前方向一致（PAUSED 时不被覆盖，留给 resume 判断）
         if (tracking) {
             reverse_ = reverse;
@@ -950,9 +1343,10 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
             ResetLimiters();
             last_control_time_ = ros::Time();
             // 直接构造零速指令（默认全 0）
-            publish_cmd = true;
+            if (protected_owned_ && state_ != State::PAUSED) ReleaseProtectedLocked();
+            publish_cmd = !protected_owned_;
             // 发布期望里程计（当前目标航点），方便 RViz 观察
-            publish_desired_step = !waypoints_.empty();
+            publish_desired_step = !route.empty();
             // 检测 FINISHED 状态，设置巡航完成标志
             if (state_ == State::FINISHED && !cruise_complete_pending_) {
                 cruise_complete_pending_ = true;
@@ -961,6 +1355,9 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
             if (state_ == State::RETURN_FINISHED && !return_complete_pending_) {
                 return_complete_pending_ = true;
             }
+        } else if (step == ExecutionStep::Hold) {
+            last_control_time_ = ros::Time();
+            publish_desired_step = !route.empty();
         } else {
             // RUNNING / RETURNING / RETURN_ALIGN：需要里程计的控制逻辑
 
@@ -970,7 +1367,7 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                     "[WaypointTracker] RUNNING but no odometry received on %s",
                     config_.current_odometry_topic.c_str());
                 publish_cmd = true;  // 发零速保持安全
-                publish_desired_step = !waypoints_.empty();
+                publish_desired_step = !route.empty();
             } else {
                 const double odometry_age =
                     (now - latest_odometry_stamp_).toSec();
@@ -982,11 +1379,12 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                         odometry_age, config_.odometry_timeout_s);
                     ResetLimiters();
                     last_control_time_ = ros::Time();
-                    if (!stale_zero_command_sent_) {
+                    if (!stale_zero_command_sent_ && !protected_step) {
                         publish_zero_once = true;
                         stale_zero_command_sent_ = true;
                     }
-                    publish_desired_step = !waypoints_.empty();
+                    if (protected_step) RejectProtectedOutputLocked("stale_tracker_odometry");
+                    publish_desired_step = !route.empty();
                 } else {
                     stale_zero_command_sent_ = false;
 
@@ -1035,8 +1433,8 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                                 "yaw_err=%.1f deg, yaw_rate=%.2f rad/s",
                                 abs_yaw_err * 180.0 / kPi, out_cmd.angular.z);
                         }
-                    } else if (waypoints_.empty() ||
-                        current_index_ >= waypoints_.size()) {
+                    } else if (route.empty() ||
+                        current_index_ >= route.size()) {
                         EnterFinishedLocked();
                         publish_cmd = true;
                         publish_desired_step = false;
@@ -1053,14 +1451,52 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                             latest_odometry_.pose.pose.orientation);
 
                         // 限幅器内部对 dt<=0 已做防御（保持 v_cmd 不变）
-                        ComputeDesiredWorldVelocities(
-                            dt, current_yaw,
-                            &vx_world, &vy_world, &vz_world, &vyaw,
-                            &arrived);
+                        const auto& original = route[current_index_];
+                        const auto stage = cruise_progress_.stage();
+                        const bool boundary = !reverse &&
+                            ((stage == RouteStage::Ascent && original.source_index == enter_source_index_) ||
+                             (stage == RouteStage::RoofCruise && original.source_index == exit_source_index_));
+                        const Waypoint target = temporary ? TemporaryTargetLocked() : original;
+                        const bool final_original = !reverse && !temporary && current_index_ + 1 == route.size();
+                        const bool precise_arrival = temporary || boundary ||
+                            (observable_boundaries_ && final_original) ||
+                            (protected_step && (final_original || ascent_rejoined_));
+                        if (handoff) {
+                            const auto& position = latest_odometry_.pose.pose.position;
+                            arrived = std::hypot(target.x_m - position.x, target.y_m - position.y)
+                                          <= config_.xy_arrival_tolerance_m &&
+                                      std::abs(target.z_m - position.z) <= config_.z_arrival_tolerance_m;
+                        } else {
+                            ComputeDesiredWorldVelocities(target, temporary ? temporary_phase_ : phase_,
+                                precise_arrival, dt, current_yaw, &vx_world, &vy_world, &vz_world, &vyaw, &arrived);
+                        }
 
-                        if (arrived) {
+                        bool submitted = !handoff || arrived;
+                        if (protected_step && !handoff) {
+                            geometry_msgs::Twist protected_command;
+                            TransformWorldFluVelocityToBodyFlu(vx_world, vy_world, current_yaw,
+                                &protected_command.linear.x, &protected_command.linear.y);
+                            protected_command.linear.z = vz_world;
+                            protected_command.angular.z = vyaw;
+                            submitted = SubmitProtectedLocked(protected_command);
+                        }
+                        if (protected_step && final_original && submitted && arrived) {
+                            final_handoff_pending_ = true;
+                            submitted = ReleaseProtectedLocked();
+                            if (!submitted) PublishAvoidanceStatusLocked("handoff_pending");
+                        } else if (handoff) {
+                            RequestProtectedHoldLocked();
+                            PublishAvoidanceStatusLocked("final_target_unconfirmed");
+                        }
+
+                        if (!submitted) {
+                            publish_desired_step = true;
+                        } else if (temporary) {
+                            if (arrived) AdvanceTemporaryLocked();
+                            publish_desired_step = true;
+                        } else if (arrived) {
                             const std::size_t old_index = current_index_;
-                            const bool current_is_stop = waypoints_[current_index_].stop;
+                            const bool current_is_stop = route[current_index_].stop;
 
                             if (reverse) {
                                 // ── 返航方向：索引递减，到 index 0 即回到第一个停留点 ──
@@ -1098,20 +1534,58 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                             } else {
                                 // ── 正方向：索引递增（原有逻辑） ──
                                 ++current_index_;
+                                const auto before = cruise_progress_.stage();
+                                const auto& target = route[old_index];
+                                if ((before == RouteStage::Ascent && target.source_index == enter_source_index_) ||
+                                    (before == RouteStage::RoofCruise && target.source_index == exit_source_index_)) {
+                                    const auto& position = latest_odometry_.pose.pose.position;
+                                    const auto result = cruise_progress_.ObserveTarget(
+                                        target.source_index, true,
+                                        std::hypot(target.x_m - position.x, target.y_m - position.y),
+                                        target.z_m - position.z, config_.xy_arrival_tolerance_m,
+                                        config_.z_arrival_tolerance_m);
+                                    if (result == TargetResult::Incompatible) {
+                                        ROS_WARN("[WaypointTracker] Stage observation ended at source index %zu: "
+                                                 "legacy target passed without strict XYZ arrival.", target.source_index);
+                                    }
+                                    if (before != cruise_progress_.stage()) PublishCruiseStageLocked();
+                                } else if (task_avoidance_.any() &&
+                                    ((before == RouteStage::Ascent && target.source_index > enter_source_index_) ||
+                                     (before == RouteStage::RoofCruise && target.source_index > exit_source_index_))) {
+                                    cruise_progress_.End();
+                                    PublishCruiseStageLocked();
+                                }
 
+                                if (protected_step) {
+                                    if (before != cruise_progress_.stage()) ResetAvoidanceExecutionLocked();
+                                    ascent_rejoined_ = false;
+                                }
+                                stage_boundary_failed_ = task_avoidance_.any() &&
+                                    cruise_progress_.stage() == RouteStage::None &&
+                                    current_index_ < route.size() &&
+                                    AvoidanceEnabledForSource(route[current_index_].source_index, task_avoidance_);
+                                if (stage_boundary_failed_) {
+                                    // An observed XY-only legacy pass cannot
+                                    // commit a transition into protected Cruise.
+                                    current_index_ = old_index;
+                                    ResetLimiters();
+                                    publish_cmd = true;
+                                }
                                 if (current_is_stop) {
                                     ROS_INFO("[WaypointTracker] Arrived at stop waypoint #%d (index %zu/%zu)",
-                                             waypoints_[old_index].stop_number,
+                                             route[old_index].stop_number,
                                              old_index,
-                                             waypoints_.empty() ? 0 : (waypoints_.size() - 1));
-                                    stop_arrived_number = waypoints_[old_index].stop_number;
+                                             route.empty() ? 0 : (route.size() - 1));
+                                    stop_arrived_number = route[old_index].stop_number;
                                 } else {
                                     ROS_DEBUG("[WaypointTracker] Arrived at waypoint %zu/%zu (pass-through)",
                                               old_index,
-                                              waypoints_.empty() ? 0 : (waypoints_.size() - 1));
+                                              route.empty() ? 0 : (route.size() - 1));
                                 }
 
-                                if (current_index_ >= waypoints_.size()) {
+                                if (stage_boundary_failed_) {
+                                    publish_desired_step = true;
+                                } else if (current_index_ >= route.size()) {
                                     EnterFinishedLocked();
                                     publish_cmd = true;
                                     publish_desired_step = false;
@@ -1158,6 +1632,7 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                 }
             }
         }
+        if (protected_step) publish_cmd = false;
     }  // unlock
 
     if (publish_zero_once) {
@@ -1201,19 +1676,25 @@ void WaypointTracker::PublishStatus() {
     const char* state_name = "UNKNOWN";
     std::size_t index = 0;
     std::size_t total = 0;
+    std::size_t stop_total = 0;
     bool reverse = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         state_name = StateName();
         index = current_index_;
-        total = waypoints_.size();
+        const auto& route = ActiveRoute();
+        total = route.size();
+        stop_total = std::count_if(route.begin(), route.end(), [](const Waypoint& point) {
+            return point.stop;
+        });
         reverse = reverse_;
+        PublishCruiseStageLocked();
     }
 
-    char buf[128];
+    char buf[192];
     std::snprintf(buf, sizeof(buf),
-                  "{\"state\":\"%s\",\"index\":%zu,\"total\":%zu,\"reverse\":%s}",
-                  state_name, index, total, reverse ? "true" : "false");
+                  "{\"state\":\"%s\",\"index\":%zu,\"total\":%zu,\"reverse\":%s,\"stop_total\":%zu}",
+                  state_name, index, total, reverse ? "true" : "false", stop_total);
 
     std_msgs::String msg;
     msg.data = buf;
@@ -1230,7 +1711,8 @@ void WaypointTracker::PublishStatus() {
 //   PHASE_MOVE  ：xy/z 同时收敛到目标位置；yaw 用小 P 保持目标 yaw；
 //                 到达判定基于 xy 与 z 容差（ignore_arrival_yaw=false 时还要求 yaw 容差）。
 //                 到达后所有速度置零、所有限幅器 Reset、返回 arrived=true。
-void WaypointTracker::ComputeDesiredWorldVelocities(double dt,
+void WaypointTracker::ComputeDesiredWorldVelocities(const Waypoint& target, Phase& tracking_phase,
+                                                    bool precise_arrival, double dt,
                                                     double current_yaw_rad,
                                                     double* vx_world,
                                                     double* vy_world,
@@ -1243,7 +1725,6 @@ void WaypointTracker::ComputeDesiredWorldVelocities(double dt,
     *vyaw = 0.0;
     *arrived = false;
 
-    const Waypoint& target = waypoints_[current_index_];
     const auto& current_pos = latest_odometry_.pose.pose.position;
 
     // 返航时航点里记录的是"去程"朝向：翻转 180° 后机头才朝反方向的行进方向，
@@ -1255,10 +1736,10 @@ void WaypointTracker::ComputeDesiredWorldVelocities(double dt,
     const double abs_yaw_err = std::fabs(yaw_err);
 
     // ---------------- 阶段 1：原地旋转 ----------------
-    if (phase_ == Phase::PHASE_ROTATE) {
+    if (tracking_phase == Phase::PHASE_ROTATE) {
         if (abs_yaw_err <= config_.yaw_rotation_tolerance_rad) {
             // 已在旋转容差内，直接切到移动阶段，并继续走 PHASE_MOVE 分支
-            phase_ = Phase::PHASE_MOVE;
+            tracking_phase = Phase::PHASE_MOVE;
             // 不 return，继续 fall-through 进入 PHASE_MOVE 计算
         } else {
             // 仅旋转 yaw：xy 和 z 速度保持 0
@@ -1279,7 +1760,7 @@ void WaypointTracker::ComputeDesiredWorldVelocities(double dt,
     }
 
     // ---------------- 阶段 2：xy + z 移动，yaw 保持 ----------------
-    const bool is_stop = target.stop;
+    const bool is_stop = target.stop || precise_arrival;
 
     // XY — 所有航点逻辑一致
     const double dx = target.x_m - current_pos.x;
@@ -1385,14 +1866,15 @@ void WaypointTracker::PublishVelocityCommandWorldFlu(double vx_world,
 }
 
 void WaypointTracker::PublishDesiredOdometryStep() {
-    if (waypoints_.empty()) {
+    const auto& route = ActiveRoute();
+    if (route.empty()) {
         return;
     }
     std::size_t idx = current_index_;
-    if (idx >= waypoints_.size()) {
-        idx = waypoints_.size() - 1;
+    if (idx >= route.size()) {
+        idx = route.size() - 1;
     }
-    const Waypoint& wp = waypoints_[idx];
+    const Waypoint& wp = route[idx];
 
     nav_msgs::Odometry msg;
     msg.header.stamp = ros::Time::now();

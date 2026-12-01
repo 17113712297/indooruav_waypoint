@@ -14,11 +14,14 @@
 
   <buildtool_depend>catkin</buildtool_depend>
 
+  <exec_depend>indooruav_controller</exec_depend>
   <depend>roscpp</depend>
   <depend>roslib</depend>
   <depend>std_srvs</depend>
   <depend>std_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
+  <depend>indooruav_avoidance</depend>
+  <depend>indooruav_msgs</depend>
   <depend>yaml-cpp</depend>
 </package>

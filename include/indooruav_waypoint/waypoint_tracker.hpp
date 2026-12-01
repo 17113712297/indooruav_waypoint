@@ -15,28 +15,53 @@
 #ifndef INDOORUAV_WAYPOINT_WAYPOINT_TRACKER_HPP_
 #define INDOORUAV_WAYPOINT_WAYPOINT_TRACKER_HPP_
 
+#include <array>
 #include <atomic>
+#include <memory>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <geometry_msgs/Quaternion.h>
 #include <geometry_msgs/Twist.h>
 #include <nav_msgs/Odometry.h>
+#include <nav_msgs/Path.h>
 #include <ros/ros.h>
 #include <std_msgs/UInt32.h>
 #include <std_srvs/Empty.h>
+
+#include "indooruav_avoidance/framework.hpp"
+#include "indooruav_avoidance/ros_input.hpp"
+#include "indooruav_waypoint/cruise_route.hpp"
 
 #include "indooruav_waypoint/smooth_velocity_limiter.hpp"
 
 namespace indooruav_waypoint {
 
-class WaypointTracker {
+// In-process protected transport. The provider owns physical control authority,
+// expiry and handoff checks. Callbacks are serialized on the Tracker control
+// thread. Release polls the same handoff after a single HOLD request and must
+// return promptly while the provider waits for external evidence. The default
+// node supplies no provider.
+class CruiseMotionOutput {
 public:
-    WaypointTracker();
-    ~WaypointTracker();
+    virtual ~CruiseMotionOutput() = default;
+    virtual bool Ready(const std::string& task_id) const = 0;
+    virtual bool Submit(const indooruav_avoidance::Decision& decision,
+                        const geometry_msgs::Twist& body_flu) = 0;
+    virtual void Hold() = 0;
+    virtual bool Release(const indooruav_avoidance::Scope& last_motion_scope) = 0;
+};
 
+class WaypointTracker : private indooruav_avoidance::Executor {
+public:
+    explicit WaypointTracker(std::array<indooruav_avoidance::Strategy*, 3> strategies = {},
+                             indooruav_avoidance::Guard* guard = nullptr,
+                             CruiseMotionOutput* motion_output = nullptr);
+    ~WaypointTracker();
     // 不可拷贝
     WaypointTracker(const WaypointTracker&) = delete;
     WaypointTracker& operator=(const WaypointTracker&) = delete;
@@ -61,6 +86,7 @@ private:
 
     // 内存中的航点（位置 + yaw，单位米/弧度）
     struct Waypoint {
+        std::size_t source_index = 0;
         double x_m = 0.0;
         double y_m = 0.0;
         double z_m = 0.0;
@@ -77,6 +103,9 @@ private:
         std::string velocity_command_topic;
         std::string stop_arrived_topic;
         std::string status_topic;
+        std::string avoidance_cloud_topic;
+        std::string avoidance_route_frame;
+        bool publish_memory_route = false;
 
         // services
         std::string start_service_name;
@@ -144,22 +173,57 @@ private:
 
     // ROS 回调
     void OdometryCallback(const nav_msgs::Odometry::ConstPtr& msg);
+    void OdometryEvent(const ros::MessageEvent<nav_msgs::Odometry const>& event);
+    void IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& msg,
+                              bool trusted_event, const std::string& publisher,
+                              const ros::M_string& connection);
+
     void ControlTimerCallback(const ros::TimerEvent& event);
     void CruiseCompleteTimerCallback(const ros::TimerEvent& event);
     void ReturnCompleteTimerCallback(const ros::TimerEvent& event);
 
-    bool StartServiceCallback(std_srvs::Empty::Request& req,
-                              std_srvs::Empty::Response& res);
+    bool StartServiceCallback(ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event);
+    bool CheckCruiseRequest(const std::string& task_id, const AvoidanceSettings& options,
+                            std::string* diagnostic) const;
+    void BuildMemoryRouteLocked();
+    void PublishMemoryRouteLocked();
+    void BeginCruiseObservation(const std::string& task_id, const AvoidanceSettings& options);
+    void EndCruiseObservation();
+    void RetireTaskLocked();
+    void ResetCompletionNotificationsLocked();
+    void NotifyCompletion(State completed_state, ros::ServiceClient& client, const char* service,
+                          int max_retries, int& retries, std::atomic<bool>& pending);
+    void PublishCruiseStageLocked();
     bool PauseServiceCallback(std_srvs::Empty::Request& req,
                               std_srvs::Empty::Response& res);
-    bool StopServiceCallback(std_srvs::Empty::Request& req,
-                             std_srvs::Empty::Response& res);
+    bool StopServiceCallback(ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event);
     bool ReturnServiceCallback(std_srvs::Empty::Request& req,
                                std_srvs::Empty::Response& res);
 
+    enum class ExecutionStep { Legacy, Hold, Original, Temporary, FinalHandoff };
+    const std::vector<Waypoint>& ActiveRoute() const;
+    bool CompatibleStagedRoute(const AvoidanceSettings& options, std::string* diagnostic) const;
+    bool AvoidanceEnabledForSource(std::size_t source_index, const AvoidanceSettings& options) const;
+    void SetTaskRouteLocked(const AvoidanceSettings& options);
+    indooruav_avoidance::Context AvoidanceContextLocked() const;
+    indooruav_avoidance::ExecutionResult Apply(const indooruav_avoidance::Decision& decision,
+        const indooruav_avoidance::Context& context, indooruav_avoidance::TimePoint now) override;
+    ExecutionStep SelectExecutionStepLocked(const ros::Time& now);
+    void ResetAvoidanceExecutionLocked();
+    void HoldAvoidanceLocked();
+    void RequestProtectedHoldLocked();
+    void SuspendAvoidanceLocked();
+    bool ReleaseProtectedLocked();
+    void PublishAvoidanceStatusLocked(const char* reason);
+    Waypoint TemporaryTargetLocked() const;
+    void AdvanceTemporaryLocked();
+    bool RejectProtectedOutputLocked(const char* reason);
+    bool SubmitProtectedLocked(const geometry_msgs::Twist& command);
+
     // 控制核心
     void RunControlStep(const ros::Time& now);
-    void ComputeDesiredWorldVelocities(double dt,
+    void ComputeDesiredWorldVelocities(const Waypoint& target, Phase& tracking_phase,
+                                       bool precise_arrival, double dt,
                                        double current_yaw_rad,
                                        double* vx_world,
                                        double* vy_world,
@@ -177,7 +241,7 @@ private:
     void PublishDesiredOdometryStep();
     void PublishStatus();
     void ResetLimiters();
-    void EnterIdleLocked();
+    void EnterIdleLocked(bool preserve_core_task = false);
     void EnterRunningLocked();
     void EnterPausedLocked();
     void EnterFinishedLocked();
@@ -185,6 +249,7 @@ private:
     // 返航到达第一个停留点后的“降落前对准”：原地额外旋转
     // return_align_extra_yaw_deg（默认 180°）。返回 false 表示无需对准。
     bool EnterReturnAlignLocked();
+    void ResumeReturnAlignLocked();
     void EnterReturnFinishedLocked();
     const char* StateName() const;
 
@@ -209,6 +274,25 @@ private:
     ros::Publisher desired_odometry_publisher_;
     ros::Publisher stop_arrived_publisher_;
     ros::ServiceServer start_service_;
+    ros::Publisher cruise_stage_publisher_;
+    ros::Publisher memory_route_publisher_;
+    nav_msgs::Path memory_path_;
+    std::uint64_t memory_path_version_ = 0;
+    std::uint32_t memory_sequence_ = 0;
+    ros::Time memory_last_publication_stamp_;
+    std::string memory_last_publication_task_, memory_last_publication_frame_, memory_last_publication_child_;
+    bool memory_last_publication_active_ = false;
+    bool memory_last_publication_resume_ = false, memory_last_publication_good_ = false;
+    // Initial inactive coalescing never resets after an active route or source fault.
+    bool memory_ever_active_ = false, memory_initial_disabled_ = false;
+    bool memory_input_trusted_ = false, memory_initial_pending_ = false;
+    std::string memory_initial_peer_, memory_initial_frame_, memory_initial_child_;
+    ros::M_string memory_initial_connection_;
+    std::uint64_t memory_initial_pose_high_ = 0;
+    indooruav_avoidance::TimePoint memory_input_received_{}, memory_initial_deadline_{};
+
+    std::size_t memory_return_start_ = 0;
+    ros::Publisher avoidance_status_publisher_;
     ros::ServiceServer pause_service_;
     ros::ServiceServer stop_service_;
     ros::ServiceServer return_service_;
@@ -236,6 +320,42 @@ private:
 
     // 航点
     std::vector<Waypoint> waypoints_;
+    std::vector<Waypoint> staged_waypoints_;
+    std::vector<Waypoint> mission_waypoints_;
+    std::string staged_route_error_;
+    std::uint64_t route_revision_ = 0;
+    AvoidanceSettings task_avoidance_;
+    bool stage_boundary_failed_ = false;
+
+    CruiseMotionOutput* const motion_output_;
+    const indooruav_avoidance::Limits avoidance_limits_;
+    indooruav_avoidance::Framework avoidance_framework_;
+    std::unique_ptr<indooruav_avoidance::RosInput> avoidance_input_;
+    indooruav_avoidance::Progress execution_progress_;
+    indooruav_avoidance::Mode suspended_mode_ = indooruav_avoidance::Mode::Original;
+    indooruav_avoidance::Plan temporary_plan_;
+    indooruav_avoidance::Scope temporary_scope_;
+    indooruav_avoidance::Decision accepted_decision_;
+    std::uint64_t last_decision_sequence_ = 0;
+    bool resume_requested_ = false;
+    bool ascent_rejoined_ = false;
+    bool protected_owned_ = false;
+    bool protected_release_started_ = false;
+    bool output_fault_ = false;
+    bool final_handoff_pending_ = false;
+    indooruav_avoidance::Scope protected_scope_;
+    Phase temporary_phase_ = Phase::PHASE_ROTATE;
+    double temporary_yaw_rad_ = 0.0;
+    std::string last_avoidance_status_;
+
+    bool observable_boundaries_ = false;
+    std::size_t enter_source_index_ = 0, exit_source_index_ = 0;
+    CruiseProgress cruise_progress_;
+    std::string task_id_;
+    bool core_task_ = false;
+    std::uint64_t core_run_ = 0;
+    std::unordered_set<std::string> retired_core_tasks_;
+    std::size_t tracking_run_ = 0;
     std::size_t current_index_ = 0;
 
     // 实时里程计
@@ -252,6 +372,8 @@ private:
 
     // 返航末段“降落前对准”的目标 yaw（RETURN_ALIGN 状态使用）
     double return_align_target_yaw_ = 0.0;
+    // Pause keeps this absolute goal; stop/new runs clear it.
+    bool return_align_pending_ = false;
 
     // 限幅器：XY 在世界系下分两个轴跑独立限幅器，
     // 这样航点切换时方向跳变可被限幅器自然处理为平滑过渡（即"切弯"）。
