@@ -195,6 +195,7 @@ private:
     void ResetCompletionNotificationsLocked();
     void NotifyCompletion(State completed_state, ros::ServiceClient& client, const char* service,
                           int max_retries, int& retries, std::atomic<bool>& pending);
+    RouteStage ObservedRouteStageLocked() const;
     void PublishCruiseStageLocked();
     bool PauseServiceCallback(std_srvs::Empty::Request& req,
                               std_srvs::Empty::Response& res);
@@ -248,6 +249,7 @@ private:
     void EnterPausedLocked();
     void EnterFinishedLocked();
     void EnterReturningLocked();
+    void ResumeReturningLocked();
     // 返航到达第一个停留点后的“降落前对准”：原地额外旋转
     // return_align_extra_yaw_deg（默认 180°）。返回 false 表示无需对准。
     bool EnterReturnAlignLocked();

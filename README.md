@@ -468,6 +468,6 @@ roslaunch indooruav_waypoint bringup_waypoint_tracker.launch \
 
 构建时启用 `INDOORUAV_BUILD_SPATIAL=ON`。参数文件可以从 `indooruav_avoidance/config/spatial_observation.yaml` 复制。填写实际雷达和 Tracker 发布者、坐标系、外参和时间语义，并配置当前机体及桨叶包络、侧向余量、速度上限、处理与停机延迟、制动距离。入口会启用旧巡检的 `RouteProgress` 发布，复用现有里程计和点云采样时刻的 TF。
 
-在 Avoidance 的 YAML 中通过 `forward_pause_modes` 设置 `climb`、`roof_cruise`、`descend`。各段可选 `"off"` 或 `hover_only`。爬升与车顶巡检保留 `stage_avoidance` 名称，具体绕行实现前选用它会报配置错误。省略整个配置块时，兼容旧配置，全程正向巡航使用悬停检测。
+在 Avoidance 的 YAML 中通过 `forward_pause_modes` 设置 `climb`、`roof_cruise`、`descend`。各段可选 `"off"` 或 `hover_only`。爬升与车顶巡检保留 `stage_avoidance` 名称，绕行实现前按关闭运行。省略整个配置块时，兼容旧配置，全程正向巡航使用悬停检测。
 
-只在 Core 的正向巡航期间用有效点云查前方航线。走廊包含机体包络和预留距离，左右边缘外的回波不单独触发暂停。检测到侵入时调用当前任务的 Core 暂停服务。继续、返航使用原有人工入口。诊断可在 `/indooruav/avoidance/forward_pause/status` 查看，输入无效或过期时没有有效检测结果。
+正向巡检和返航期间，避障沿 Tracker 当前发布的有向航线检查停车走廊。返航用原 `end` 作为反向爬升与车顶段分界，用原 `start` 作为反向车顶与下降段分界。返航暂停后，原返航目标及其进度保留到人工按「返航」恢复。诊断可在 `/indooruav/avoidance/forward_pause/status` 查看，输入无效或过期时没有有效检测结果。

@@ -737,7 +737,8 @@ void WaypointTracker::BuildMemoryRouteLocked() {
     const auto& route=ActiveRoute();memory_return_start_=current_index_;
     const auto add=[&](const Waypoint& point){
         geometry_msgs::PoseStamped p;p.pose.position.x=point.x_m;p.pose.position.y=point.y_m;p.pose.position.z=point.z_m;
-        p.pose.orientation.z=std::sin(point.yaw_rad*.5);p.pose.orientation.w=std::cos(point.yaw_rad*.5);
+        const double yaw = point.yaw_rad + (reverse_ && config_.reverse_flip_yaw ? kPi : 0.0);
+        p.pose.orientation.z=std::sin(yaw*.5);p.pose.orientation.w=std::cos(yaw*.5);
         memory_path_.poses.push_back(p);
     };
     if(reverse_) {for(std::size_t i=current_index_+1;i>0;--i)add(route[i-1]);}
@@ -790,7 +791,7 @@ void WaypointTracker::PublishMemoryRouteLocked() {
        latest_odometry_.header.frame_id==memory_last_publication_frame_&&latest_odometry_.child_frame_id==memory_last_publication_child_)return;
     indooruav_avoidance::RouteProgress msg;msg.header.stamp=publication_now;msg.header.seq=++memory_sequence_;
     msg.task_id=task_id_;msg.run_revision=tracking_run_;msg.route_revision=route_revision_;msg.path_version=memory_path_version_;
-    msg.cruise_stage=static_cast<unsigned>(cruise_progress_.stage());msg.resume_requested=resume_requested_;msg.rotating_to_target=phase_==Phase::PHASE_ROTATE;
+    msg.cruise_stage=static_cast<unsigned>(ObservedRouteStageLocked());msg.resume_requested=resume_requested_;msg.rotating_to_target=phase_==Phase::PHASE_ROTATE;
     msg.reverse=reverse_;msg.policy_modes=task_avoidance_.ModeCode();msg.odometry=latest_odometry_;msg.effective_path=memory_path_;
     msg.active=has_odometry_&&!task_id_.empty()&&(state_==State::RUNNING||state_==State::RETURNING||state_==State::RETURN_ALIGN||state_==State::PAUSED);
     msg.segment_index=reverse_&&current_index_<=memory_return_start_?memory_return_start_-current_index_:current_index_;
@@ -800,6 +801,18 @@ void WaypointTracker::PublishMemoryRouteLocked() {
     memory_route_publisher_.publish(msg);
 }
 
+RouteStage WaypointTracker::ObservedRouteStageLocked() const {
+    if (!reverse_) return cruise_progress_.stage();
+    const auto& route = ActiveRoute();
+    if (!observable_boundaries_ || current_index_ >= route.size()) return RouteStage::None;
+    // In reverse, the leg ending at the old end is still ascent. The stage
+    // changes when the Tracker advances to the next target in return order.
+    const auto target = route[current_index_].source_index;
+    if (target >= exit_source_index_) return RouteStage::Ascent;
+    if (target >= enter_source_index_) return RouteStage::RoofCruise;
+    return RouteStage::Descent;
+}
+
 void WaypointTracker::PublishCruiseStageLocked() {
     PublishMemoryRouteLocked();
     if (task_id_.empty()) return;
@@ -807,9 +820,10 @@ void WaypointTracker::PublishCruiseStageLocked() {
     message.header.stamp = ros::Time::now();
     message.task_id = task_id_;
     const bool running = state_ == State::RUNNING;
-    message.stage = RouteStageName(running ? cruise_progress_.stage() : RouteStage::None);
+    const bool returning = state_ == State::RETURNING || state_ == State::RETURN_ALIGN;
+    const auto stage = ObservedRouteStageLocked();
+    message.stage = RouteStageName(running || returning ? stage : RouteStage::None);
     message.avoidance_enabled = running && cruise_progress_.enabled();
-    const auto stage = cruise_progress_.stage();
     message.avoidance_mode = indooruav_avoidance::PolicyModeName(!running ? PolicyMode::Off :
         stage == RouteStage::Ascent ? task_avoidance_.modes[0] :
         stage == RouteStage::RoofCruise ? task_avoidance_.modes[1] :
@@ -953,10 +967,7 @@ bool WaypointTracker::StartServiceCallback(
             }
             // 暂停时保留了方向：从返航暂停恢复必须回到 RETURNING，而不是从头开始巡航
             if (reverse_) {
-                state_ = State::RETURNING;
-                phase_ = Phase::PHASE_ROTATE;
-                ResetLimiters();
-                last_control_time_ = ros::Time();
+                ResumeReturningLocked();
                 ROS_INFO_STREAM("[WaypointTracker] Resumed RETURNING from PAUSED at index "
                                 << current_index_);
             } else {
@@ -1086,6 +1097,11 @@ bool WaypointTracker::ReturnServiceCallback(std_srvs::Empty::Request& req,
         PublishCruiseStageLocked();
         return true;
     }
+    if (state_ == State::PAUSED && reverse_) {
+        ResumeReturningLocked();
+        PublishCruiseStageLocked();
+        return true;
+    }
     EnterReturningLocked();
     ROS_INFO("[WaypointTracker] RETURNING started at index %zu/%zu.",
              current_index_, waypoints_.size());
@@ -1163,11 +1179,8 @@ void WaypointTracker::EnterReturningLocked() {
         return;
     }
 
-    state_ = State::RETURNING;
     reverse_ = true;
-    phase_ = Phase::PHASE_ROTATE;
-    ResetLimiters();
-    last_control_time_ = ros::Time();
+    ResumeReturningLocked();
 
     if (current_index_ > 0) {
         --current_index_;
@@ -1176,6 +1189,13 @@ void WaypointTracker::EnterReturningLocked() {
         current_index_ = waypoints_.size() - 1;
     }
     BuildMemoryRouteLocked();
+}
+
+void WaypointTracker::ResumeReturningLocked() {
+    state_ = State::RETURNING;
+    phase_ = Phase::PHASE_ROTATE;
+    ResetLimiters();
+    last_control_time_ = ros::Time();
 }
 
 // 返航到达第一个停留点（index 0）后、进入 RETURN_FINISHED 之前的“降落前对准”：
@@ -1510,10 +1530,12 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
 
                         // 限幅器内部对 dt<=0 已做防御（保持 v_cmd 不变）
                         const auto& original = route[current_index_];
-                        const auto stage = cruise_progress_.stage();
-                        const bool boundary = !reverse &&
-                            ((stage == RouteStage::Ascent && original.source_index == enter_source_index_) ||
-                             (stage == RouteStage::RoofCruise && original.source_index == exit_source_index_));
+                        const auto stage = ObservedRouteStageLocked();
+                        const bool boundary = reverse
+                            ? config_.publish_memory_route && observable_boundaries_ &&
+                                (original.source_index == exit_source_index_ || original.source_index == enter_source_index_)
+                            : (stage == RouteStage::Ascent && original.source_index == enter_source_index_) ||
+                                (stage == RouteStage::RoofCruise && original.source_index == exit_source_index_);
                         const Waypoint target = temporary ? TemporaryTargetLocked() : original;
                         const bool final_original = !reverse && !temporary && current_index_ + 1 == route.size();
                         const bool precise_arrival = temporary || boundary ||
@@ -1583,6 +1605,7 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                                     out_cmd.angular.z = 0.0;
                                     publish_cmd = true;
                                     publish_desired_step = true;
+                                    if (stage != ObservedRouteStageLocked()) PublishCruiseStageLocked();
                                     ROS_INFO("[WaypointTracker] Return passed index %zu, "
                                              "next target index %zu.",
                                              old_index, current_index_);
