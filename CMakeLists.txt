@@ -10,6 +10,7 @@ find_package(catkin REQUIRED COMPONENTS
   std_msgs
   geometry_msgs
   nav_msgs
+  diagnostic_msgs
   indooruav_avoidance
   indooruav_msgs
 )
@@ -19,7 +20,7 @@ find_package(yaml-cpp REQUIRED)
 catkin_package(
   LIBRARIES indooruav_cruise_route
   INCLUDE_DIRS include
-  CATKIN_DEPENDS roscpp roslib std_srvs std_msgs geometry_msgs nav_msgs indooruav_avoidance indooruav_msgs
+  CATKIN_DEPENDS roscpp roslib std_srvs std_msgs geometry_msgs nav_msgs diagnostic_msgs indooruav_avoidance indooruav_msgs
 )
 
 include_directories(

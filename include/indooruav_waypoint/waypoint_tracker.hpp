@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <diagnostic_msgs/DiagnosticArray.h>
 #include <geometry_msgs/Quaternion.h>
 #include <geometry_msgs/Twist.h>
 #include <nav_msgs/Odometry.h>
@@ -81,6 +82,7 @@ private:
     // 每个航点的两阶段顺序流程（已进入 MOVE 后不会回退到 ROTATE）
     enum class Phase {
         PHASE_ROTATE,  // 阶段1：原地把 yaw 旋转到目标航点 yaw
+        PHASE_WAIT_RETURN_CLEAR, // 返航到达目标 yaw 后，保持零速等待新扫描
         PHASE_MOVE,    // 阶段2：xy 与 z 同时移动；yaw 小 P 保持目标 yaw
     };
 
@@ -176,6 +178,7 @@ private:
     // ROS 回调
     void OdometryCallback(const nav_msgs::Odometry::ConstPtr& msg);
     void OdometryEvent(const ros::MessageEvent<nav_msgs::Odometry const>& event);
+    void OnReturnCorridorStatus(const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event);
     void IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& msg,
                               bool trusted_event, const std::string& publisher,
                               const ros::M_string& connection);
@@ -226,7 +229,7 @@ private:
     // 控制核心
     void RunControlStep(const ros::Time& now);
     void ComputeDesiredWorldVelocities(const Waypoint& target, Phase& tracking_phase,
-                                       bool precise_arrival, double dt,
+                                       bool precise_arrival, bool check_return_corridor, double dt,
                                        double current_yaw_rad,
                                        double* vx_world,
                                        double* vy_world,
@@ -273,7 +276,7 @@ private:
     // ROS
     ros::NodeHandle nh_;
     ros::NodeHandle pnh_;
-    ros::Subscriber odometry_subscriber_;
+    ros::Subscriber odometry_subscriber_, return_corridor_subscriber_;
     ros::Publisher velocity_command_publisher_;
     ros::Publisher desired_odometry_publisher_;
     ros::Publisher stop_arrived_publisher_;
@@ -381,6 +384,9 @@ private:
     // 当前追踪方向：false=正方向（index 递增），true=返航（index 递减）
     // PAUSED 期间保留，用于判断 resume 时回到 RUNNING 还是 RETURNING
     bool reverse_ = false;
+    std::array<bool, 3> return_hover_stages_{};
+    double return_scan_max_age_s_ = .5;
+    ros::Time return_aligned_at_, return_clear_scan_;
 
     // 返航末段“降落前对准”的目标 yaw（RETURN_ALIGN 状态使用）
     double return_align_target_yaw_ = 0.0;

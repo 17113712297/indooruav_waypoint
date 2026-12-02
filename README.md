@@ -470,4 +470,4 @@ roslaunch indooruav_waypoint bringup_waypoint_tracker.launch \
 
 在 Avoidance 的 YAML 中通过 `forward_pause_modes` 设置 `climb`、`roof_cruise`、`descend`。各段可选 `"off"` 或 `hover_only`。爬升与车顶巡检保留 `stage_avoidance` 名称，绕行实现前按关闭运行。省略整个配置块时，兼容旧配置，全程正向巡航使用悬停检测。
 
-正向巡检和返航期间，避障沿 Tracker 当前发布的有向航线检查停车走廊。返航用原 `end` 作为反向爬升与车顶段分界，用原 `start` 作为反向车顶与下降段分界。返航暂停后，原返航目标及其进度保留到人工按「返航」恢复。诊断可在 `/indooruav/avoidance/forward_pause/status` 查看，输入无效或过期时没有有效检测结果。
+正向巡检和返航期间，避障沿 Tracker 当前发布的有向航线检查停车走廊。返航用原 `end` 作为反向爬升与车顶段分界，用原 `start` 作为反向车顶与下降段分界。返航暂停后，原返航目标及其进度保留到人工按「返航」恢复。启用只悬停的返航航段到达目标朝向后先输出零速，收到匹配当前任务、航段和路径版本的新扫描判定畅通后再平移。诊断可在 `/indooruav/avoidance/forward_pause/status` 查看，输入无效或过期时没有有效检测结果。

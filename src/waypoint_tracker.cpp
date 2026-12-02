@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -606,6 +607,19 @@ void WaypointTracker::SetupRosInterfaces() {
         "/indooruav_controller/waypoint_tracker/avoidance_status", 1, true);
     if(config_.publish_memory_route)memory_route_publisher_=nh_.advertise<indooruav_avoidance::RouteProgress>(
         "/indooruav_controller/waypoint_tracker/route_progress",1,false);
+    bool detector_enabled = false;
+    nh_.getParam("/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled", detector_enabled);
+    if (detector_enabled && config_.publish_memory_route) {
+        const std::string detector = "/forward_obstacle_pause/";
+        const std::array<std::string, 3> stages{{"climb", "roof_cruise", "descend"}};
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            return_hover_stages_[i] = nh_.param(detector + "forward_pause_modes/" + stages[i],
+                                                std::string("off")) == "hover_only";
+        }
+        nh_.param(detector + "max_source_age_s", return_scan_max_age_s_, .5);
+        return_corridor_subscriber_ = nh_.subscribe("/indooruav/avoidance/forward_pause/status", 1,
+                                                    &WaypointTracker::OnReturnCorridorStatus, this);
+    }
     cruise_stage_publisher_ = nh_.advertise<indooruav_msgs::CruiseStage>(
         "/indooruav_controller/waypoint_tracker/cruise_stage", 10, false);
     start_service_ = nh_.advertiseService(
@@ -685,6 +699,50 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
     has_odometry_ = true;
     stale_zero_command_sent_ = false;
     PublishMemoryRouteLocked();
+}
+
+void WaypointTracker::OnReturnCorridorStatus(
+    const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event) {
+    if (event.getPublisherName() != "/forward_obstacle_pause") return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ != State::RETURNING || phase_ != Phase::PHASE_WAIT_RETURN_CLEAR) return;
+    const auto report = event.getMessage();
+    if (report->status.size() != 1) return;
+    const auto& status = report->status.front();
+    if (status.name != "indooruav_avoidance/forward_pause" ||
+        status.hardware_id != "/forward_obstacle_pause" ||
+        report->header.stamp <= return_aligned_at_ || report->header.stamp > ros::Time::now()) return;
+
+    std::map<std::string, std::string> fields;
+    for (const auto& entry : status.values) {
+        if (!fields.emplace(entry.key, entry.value).second) return;
+    }
+    if (fields["direction"] != "return" || fields["task_id"] != task_id_ ||
+        fields["run_revision"] != std::to_string(tracking_run_) ||
+        fields["route_revision"] != std::to_string(route_revision_) ||
+        fields["path_version"] != std::to_string(memory_path_version_) ||
+        current_index_ > memory_return_start_ ||
+        fields["segment_index"] != std::to_string(memory_return_start_ - current_index_)) return;
+
+    if (fields["return_corridor_clear"] != "true" || fields["observation_valid"] != "true" ||
+        status.level != diagnostic_msgs::DiagnosticStatus::OK) {
+        // Heartbeats between two scans do not revoke the last clear frame.
+        if (fields["observation_valid"] != "true" || status.message != "no_forward_hit_in_scan") {
+            return_clear_scan_ = ros::Time();
+        }
+        return;
+    }
+    const auto& stamp = fields["source_stamp_ns"];
+    if (stamp.empty() || stamp.find_first_not_of("0123456789") != std::string::npos) return;
+    try {
+        ros::Time scan;
+        scan.fromNSec(std::stoull(stamp));
+        if (scan > return_aligned_at_ && scan <= report->header.stamp && scan > return_clear_scan_) {
+            return_clear_scan_ = scan;
+        }
+    } catch (const std::exception&) {
+        // Invalid timestamp cannot release the hold.
+    }
 }
 
 void WaypointTracker::StopActionDoneCallback(const std_msgs::UInt32::ConstPtr& msg) {
@@ -1547,8 +1605,12 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                                           <= config_.xy_arrival_tolerance_m &&
                                       std::abs(target.z_m - position.z) <= config_.z_arrival_tolerance_m;
                         } else {
+                            const auto stage_number = static_cast<std::size_t>(stage);
+                            const bool check_return_corridor = reverse && stage_number > 0 &&
+                                stage_number <= return_hover_stages_.size() && return_hover_stages_[stage_number - 1];
                             ComputeDesiredWorldVelocities(target, temporary ? temporary_phase_ : phase_,
-                                precise_arrival, dt, current_yaw, &vx_world, &vy_world, &vz_world, &vyaw, &arrived);
+                                precise_arrival, check_return_corridor, dt, current_yaw,
+                                &vx_world, &vy_world, &vz_world, &vyaw, &arrived);
                         }
 
                         bool submitted = !handoff || arrived;
@@ -1795,7 +1857,7 @@ void WaypointTracker::PublishStatus() {
 //                 到达判定基于 xy 与 z 容差（ignore_arrival_yaw=false 时还要求 yaw 容差）。
 //                 到达后所有速度置零、所有限幅器 Reset、返回 arrived=true。
 void WaypointTracker::ComputeDesiredWorldVelocities(const Waypoint& target, Phase& tracking_phase,
-                                                    bool precise_arrival, double dt,
+                                                    bool precise_arrival, bool check_return_corridor, double dt,
                                                     double current_yaw_rad,
                                                     double* vx_world,
                                                     double* vy_world,
@@ -1818,12 +1880,31 @@ void WaypointTracker::ComputeDesiredWorldVelocities(const Waypoint& target, Phas
     const double yaw_err = NormalizeAngleRad(target_yaw_rad - current_yaw_rad);
     const double abs_yaw_err = std::fabs(yaw_err);
 
+    if (tracking_phase == Phase::PHASE_WAIT_RETURN_CLEAR) {
+        if (abs_yaw_err > config_.yaw_rotation_tolerance_rad) {
+            tracking_phase = Phase::PHASE_ROTATE;
+            PublishMemoryRouteLocked();
+        } else {
+            const auto now = ros::Time::now();
+            if (return_clear_scan_.isZero() || return_clear_scan_ > now ||
+                !std::isfinite(return_scan_max_age_s_) ||
+                (now - return_clear_scan_).toSec() >= return_scan_max_age_s_) return;
+            tracking_phase = Phase::PHASE_MOVE;
+        }
+    }
+
     // ---------------- 阶段 1：原地旋转 ----------------
     if (tracking_phase == Phase::PHASE_ROTATE) {
         if (abs_yaw_err <= config_.yaw_rotation_tolerance_rad) {
-            // 已在旋转容差内，直接切到移动阶段，并继续走 PHASE_MOVE 分支
+            if (check_return_corridor) {
+                tracking_phase = Phase::PHASE_WAIT_RETURN_CLEAR;
+                return_aligned_at_ = ros::Time::now();
+                return_clear_scan_ = ros::Time();
+                ResetLimiters();
+                PublishMemoryRouteLocked();
+                return;
+            }
             tracking_phase = Phase::PHASE_MOVE;
-            // 不 return，继续 fall-through 进入 PHASE_MOVE 计算
         } else {
             // 仅旋转 yaw：xy 和 z 速度保持 0
             const double v_stop_yaw =
