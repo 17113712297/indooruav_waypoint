@@ -39,6 +39,7 @@ add_executable(waypoint_tracker_node
   node/waypoint_tracker_node.cpp
   src/waypoint_tracker.cpp
   src/avoidance_execution.cpp
+  src/detour_execution.cpp
 )
 add_dependencies(waypoint_tracker_node ${catkin_EXPORTED_TARGETS})
 target_link_libraries(waypoint_tracker_node
@@ -80,3 +81,13 @@ install(DIRECTORY launch config
 install(FILES waypoints/fangz1.yaml
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/waypoints
 )
+
+if(CATKIN_ENABLE_TESTING)
+  add_executable(detour_tracker_test test/detour_tracker_test.cpp
+    src/waypoint_tracker.cpp src/avoidance_execution.cpp src/detour_execution.cpp)
+  add_dependencies(detour_tracker_test ${catkin_EXPORTED_TARGETS})
+  target_link_libraries(detour_tracker_test indooruav_cruise_route ${catkin_LIBRARIES} ${YAML_CPP_LIBRARIES})
+  add_test(NAME indooruav_detour_tracker
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/run_detour_tracker_test.py
+      --binary $<TARGET_FILE:detour_tracker_test>)
+endif()

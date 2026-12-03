@@ -1,0 +1,540 @@
+#include <ros/ros.h>
+#include <diagnostic_msgs/DiagnosticArray.h>
+#include <nav_msgs/Odometry.h>
+#include <std_srvs/Empty.h>
+#include <indooruav_avoidance/framework.hpp>
+#include <indooruav_avoidance/ros_input.hpp>
+#include <indooruav_waypoint/cruise_route.hpp>
+#include <indooruav_waypoint/smooth_velocity_limiter.hpp>
+#include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <unordered_set>
+#define private public
+#include <indooruav_waypoint/waypoint_tracker.hpp>
+#undef private
+#include <stdexcept>
+#include <iostream>
+#include <limits>
+void ck(bool v,const char* why){if(!v)throw std::runtime_error(why);}
+int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
+ ros::param::set("/indooruav_waypoint/waypoint_tracker/forward_detour_enabled",true);
+ ros::param::set("/indooruav_waypoint/waypoint_tracker/publish_memory_route",true);
+ ros::param::set("/forward_obstacle_pause/forward_pause_modes/climb","stage_avoidance");
+ ros::param::set("/forward_obstacle_pause/forward_pause_modes/roof_cruise","stage_avoidance");
+ ros::param::set("/forward_obstacle_pause/map_frame","world");
+ ros::param::set("/forward_obstacle_pause/expected_route_reference_frame","base");
+ ros::param::set("/forward_obstacle_pause/risk_speed_bound_mps",0.5);
+ ros::param::set("/forward_obstacle_pause/risk_latency_s",0.5);
+ ros::param::set("/forward_obstacle_pause/risk_braking_distance_m",0.4);
+ ros::param::set("/indooruav_waypoint/waypoint_tracker/waypoints_file_path","waypoints/fangz1.yaml");
+ indooruav_waypoint::WaypointTracker t;
+ t.staged_waypoints_.clear();t.waypoints_.clear();t.staged_waypoints_.resize(6);t.waypoints_.resize(2);
+ for(size_t i=0;i<6;++i){t.staged_waypoints_[i].source_index=i;t.staged_waypoints_[i].x_m=i;}
+ t.waypoints_[0]=t.staged_waypoints_[0];t.waypoints_[1]=t.staged_waypoints_[5];
+ t.enter_source_index_=2;t.exit_source_index_=4;t.observable_boundaries_=true;
+ t.latest_odometry_.header.frame_id="world";t.latest_odometry_.child_frame_id="base";
+ t.latest_odometry_.pose.pose.orientation.w=1;t.has_odometry_=true;
+ t.BeginCruiseObservation("test-task",{});
+ ck(t.ActiveRoute().size()==6,"production detour must preserve all original candidate points without injected framework");
+
+ using Request=indooruav_avoidance::DetourRequest;
+ using Result=indooruav_avoidance::DetourResult;
+ using Tracker=indooruav_waypoint::WaypointTracker;
+ unsigned checks=1;
+ const auto check=[&](bool value,const char* reason){++checks;ck(value,reason);};
+ double clock=100;
+ const auto tick=[&](double dt){clock+=dt;ros::Time::setNow(ros::Time(clock));t.latest_odometry_stamp_=ros::Time(clock);t.latest_odometry_.header.stamp=ros::Time(clock);};
+ tick(0);
+ const auto setup=[&](){
+   t.ResetDetour();t.latest_odometry_.header.frame_id="world";t.latest_odometry_.child_frame_id="base";
+   t.latest_odometry_.pose.pose.orientation={};t.latest_odometry_.pose.pose.orientation.w=1;
+   t.latest_odometry_.header.stamp=ros::Time(clock);t.latest_odometry_.twist.twist={};t.current_index_=3;t.EnterRunningLocked();
+   t.cruise_progress_.Begin(2,4,{});
+   t.cruise_progress_.ObserveTarget(2,true,0,0,.15,.15);
+   for(auto& p:t.staged_waypoints_)p.z_m=5;
+   for(auto& p:t.mission_waypoints_)p.z_m=5;
+   t.latest_odometry_.pose.pose.position.x=2;
+   t.latest_odometry_.pose.pose.position.y=0;
+   t.latest_odometry_.pose.pose.position.z=5;
+   t.latest_odometry_stamp_=ros::Time(clock);
+   t.detour_odometry_rejected_=false;  // The fixture installs a fresh, valid sample.
+   t.RequestDetour(Request::TRACK);
+ };
+ const auto deliver=[&](std::uint8_t status,unsigned offset=0,
+                        std::vector<geometry_msgs::Point> goals={},const std::string& sender="/forward_detour",bool settle=true){
+   if (settle && t.detour_stopping_) {
+     geometry_msgs::Twist stop;
+     for (int sample=0;sample<3;++sample) {
+       tick(.045);t.DetourControl(ros::Time(clock),&stop);
+     }
+   }
+   const auto q=t.detour_request_;
+   tick(.02);
+   auto r=boost::make_shared<Result>();
+   r->task_id=q.task_id;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
+   r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
+   r->header.stamp=ros::Time(clock);r->source_stamp=ros::Time(clock-.005);
+   r->valid_until=ros::Time(clock+.2);r->status=status;r->rejoin_offset=offset;r->goals=goals;
+   auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]=sender;
+   t.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
+ };
+ const auto point=[](double x,double y,double z){geometry_msgs::Point p;p.x=x;p.y=y;p.z=z;return p;};
+ // Source validity must gate ordinary TRACK output, before any branch exists.
+ geometry_msgs::Twist source_cmd;
+ const auto source_fault=[&](const char* reason){
+   source_cmd={};check(t.DetourControl(ros::Time(clock),&source_cmd)&&t.detour_human_&&
+     !t.detour_have_result_&&source_cmd.linear.x==0&&source_cmd.linear.z==0,reason);
+ };
+ setup();deliver(Result::CLEAR);t.latest_odometry_.header.stamp=ros::Time(clock-.3);
+ source_fault("fresh receipt cannot launder stale original source stamp into TRACK clearance");
+ setup();deliver(Result::CLEAR);t.latest_odometry_.header.stamp=ros::Time(clock+.01);
+ source_fault("future original source stamp revokes TRACK clearance");
+ setup();deliver(Result::CLEAR);t.latest_odometry_.header.frame_id="other";
+ source_fault("changed parent frame revokes TRACK clearance");
+ setup();deliver(Result::CLEAR);t.latest_odometry_.child_frame_id="other";
+ source_fault("changed child frame revokes TRACK clearance");
+ setup();deliver(Result::CLEAR);t.latest_odometry_.pose.pose.orientation.w=0;
+ source_fault("invalid orientation revokes TRACK clearance");
+ setup();deliver(Result::CLEAR);t.latest_odometry_.pose.pose.orientation.x=std::numeric_limits<double>::quiet_NaN();
+ source_fault("nonfinite orientation revokes TRACK clearance");
+ setup();deliver(Result::CLEAR);source_cmd={};
+ check(!t.DetourControl(ros::Time(clock),&source_cmd)&&!t.DetourControl(ros::Time(clock),&source_cmd),
+       "repeated control ticks may reuse a fresh source sample");
+ tick(.01);t.latest_odometry_.header.stamp=ros::Time(clock-.02);
+ source_fault("source rollback between control ticks revokes TRACK clearance");
+ setup();deliver(Result::CLEAR);
+ auto odom=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+ tick(.01);odom->header.stamp=ros::Time(clock);t.IngestOdometryLocked(odom,false,"",{});
+ const auto receipt=t.latest_odometry_stamp_;
+ clock+=.01;ros::Time::setNow(ros::Time(clock));t.IngestOdometryLocked(odom,false,"",{});
+ check(t.latest_odometry_stamp_==receipt&&!t.detour_human_,"identical replay cannot renew original receipt lease");
+ odom->pose.pose.position.x+=.1;t.IngestOdometryLocked(odom,false,"",{});
+ source_fault("changed duplicate source callback revokes clearance");
+ setup();deliver(Result::BLOCKED);
+ t.latest_odometry_.twist.twist.linear.x=.2;
+ deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)},"/forward_detour",false);
+ check(!t.detour_branch_,"PLAN cannot bind before measured physical stop");
+ geometry_msgs::Twist held;
+ tick(.045);t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_stopping_&&t.detour_request_.header.stamp.isZero()&&held.linear.x==0,
+       "moving measurement holds zero and does not publish planning authority");
+ t.latest_odometry_.twist.twist={};
+ tick(.045);t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_stopping_,"one stable source sample cannot prove physical stop");
+ t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_stopping_,"duplicate source stamp cannot count as second stationary sample");
+ const auto old_barrier=t.detour_request_.not_before;
+ tick(.045);t.DetourControl(ros::Time(clock),&held);
+ check(!t.detour_stopping_&&t.detour_request_.not_before>old_barrier,
+       "two distinct post-zero stable samples set a newer scan barrier");
+ setup();deliver(Result::BLOCKED);
+ for (int i=0;i<4;++i) {
+   t.latest_odometry_.pose.pose.position.x+=.02;
+   tick(.045);t.DetourControl(ros::Time(clock),&held);
+ }
+ check(t.detour_stopping_,"pose-only odometry with default zero twist cannot authorize a moving aircraft");
+ setup();
+ check(t.detour_request_.candidates.size()==2,"candidates include current through roof boundary only");
+ deliver(Result::CLEAR,0,{},"/spoof");
+ check(!t.detour_have_result_,"spoofed sender cannot authorize original output");
+ deliver(Result::BLOCKED);
+ check(t.detour_request_.action==Request::PLAN,"blocked original stops before autonomous planning");
+ check(!t.detour_have_result_,"blocked original clear lease revoked");
+ // The later qualified scan may have a small constant altitude difference.
+ deliver(Result::PLAN_READY,1,{point(2,1,5.001),point(4,1,5.001),point(4,0,5.001)});
+ check(t.detour_branch_&&t.current_index_==3,"binding branch never advances original cursor");
+ check(t.detour_request_.action==Request::VERIFY,"bound plan requires fresh stopped-pose verification");
+ deliver(Result::CLEAR);
+ t.last_control_time_=ros::Time(clock-.02);
+ geometry_msgs::Twist cmd;
+ check(t.DetourControl(ros::Time(clock),&cmd),"branch owns original publisher control");
+ check(cmd.linear.z==0&&cmd.angular.z==0,"roof temporary has exact zero Z and yaw");
+ t.latest_odometry_.pose.pose.position=point(2,1,5);
+ tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ check(t.current_index_==3&&t.detour_goal_==1,"intermediate goal preserves original cursor");
+ check(t.detour_request_.not_before==ros::Time(clock),"new leg requires post-stop evidence");
+ deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position=point(4,1,5);tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ check(t.detour_request_.handoff&&t.detour_request_.rejoin_offset==1,"final roof verification binds selected original target");
+ deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position=point(4,0,5);tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ check(t.current_index_==4&&!t.detour_branch_,"only completed XY rejoin commits selected original cursor");
+ check(!t.stop_action_pending_&&t.cruise_progress_.stage()==indooruav_waypoint::RouteStage::RoofCruise,
+       "temporary rejoin does not fire original photo or stage transition");
+ // XY handback still requires strict original XYZ before any original side effect.
+ setup();t.mission_waypoints_[3].z_m=5.4;
+ deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(3,0,5)});
+ deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position=point(3,0,5);tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ deliver(Result::CLEAR);
+ t.RunControlStep(ros::Time(clock));
+ check(t.current_index_==3&&t.detour_rejoined_,"XY temporary handback cannot prematurely arrive at original with Z error");
+ t.latest_odometry_.pose.pose.position.z=5.4;tick(.02);t.RunControlStep(ros::Time(clock));
+ check(t.current_index_==4&&!t.detour_rejoined_,"ordinary strict XYZ arrival commits original target after handback");
+ // Actual partial branch samples, rather than unflown planned goals, define retreat.
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position=point(2,.4,5);tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ t.EnterPausedLocked();
+ check(t.DetourReturn(),"paused partial roof branch accepts verified retreat");
+ check(!t.reverse_&&t.state_==Tracker::State::RUNNING,"retreat keeps original route upstream forward");
+ check(t.detour_request_.retreat&&t.detour_request_.action==Request::VERIFY,"retreat uses distinct verification intent");
+ deliver(Result::CLEAR);
+ check(t.detour_goals_.back().x==2&&t.detour_goals_.back().y==0,"retreat ends at actual entry pose");
+ check(t.detour_goals_.front().y==.4,"retreat begins at actual flown position");
+ // An invalid odometry callback can precede the asynchronous Core pause.
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);
+ auto displaced=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+ clock+=.045;ros::Time::setNow(ros::Time(clock));displaced->header.stamp=ros::Time(clock);
+ displaced->pose.pose.position=point(2,.25,5);
+ t.IngestOdometryLocked(displaced,false,"",{});
+ auto wrong_frame=boost::make_shared<nav_msgs::Odometry>(*displaced);
+ clock+=.045;ros::Time::setNow(ros::Time(clock));wrong_frame->header.stamp=ros::Time(clock);wrong_frame->header.frame_id="other";
+ wrong_frame->pose.pose.position.y=42;
+ t.IngestOdometryLocked(wrong_frame,false,"",{});
+ check(t.detour_human_&&!t.detour_have_result_&&t.latest_odometry_.header.frame_id=="other",
+       "rejected frame remains in the ingress snapshot until a fresh sample replaces it");
+ t.EnterPausedLocked();
+ clock+=.045;ros::Time::setNow(ros::Time(clock));displaced->header.stamp=ros::Time(clock);
+ displaced->pose.pose.position.y=.29;
+ t.IngestOdometryLocked(displaced,false,"",{});
+ check(t.DetourReturn(),"fresh qualified position allows retreat after an invalid frame");
+ deliver(Result::CLEAR);
+ check(t.detour_request_.goals.size()==3 &&
+       t.detour_request_.goals.front().y==.29 &&
+       t.detour_request_.goals[1].y==.25 && t.detour_request_.goals.back().y==0,
+       "paused and stopped retreat trace includes only accepted odometry samples");
+
+ // A pose rejected at receipt cannot become admissible as ROS time advances.
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);
+ clock+=.045;ros::Time::setNow(ros::Time(clock));
+ auto future_pose=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+ future_pose->header.stamp=ros::Time(clock+.05);
+ future_pose->pose.pose.position=point(2,42,5);
+ t.IngestOdometryLocked(future_pose,false,"",{});
+ check(t.detour_human_&&!t.detour_have_result_,"future source is rejected on arrival");
+ clock+=.06;ros::Time::setNow(ros::Time(clock));
+ const auto rejected_receipt=t.latest_odometry_stamp_;
+ t.IngestOdometryLocked(future_pose,false,"",{});
+ check(t.latest_odometry_stamp_==rejected_receipt,"replayed rejected sample cannot renew its receipt timestamp");
+ t.EnterPausedLocked();
+ check(!t.DetourReturn()&&t.state_==Tracker::State::PAUSED,
+       "return stays paused until a different qualified sample replaces the rejected pose");
+ clock+=.045;ros::Time::setNow(ros::Time(clock));
+ auto healthy_pose=boost::make_shared<nav_msgs::Odometry>(*future_pose);
+ healthy_pose->header.stamp=ros::Time(clock);healthy_pose->pose.pose.position=point(2,.29,5);
+ t.IngestOdometryLocked(healthy_pose,false,"",{});
+ check(t.DetourReturn(),"fresh accepted pose permits retreat verification");
+ deliver(Result::CLEAR);
+ check(t.detour_request_.goals.size()==2 && t.detour_request_.goals.front().y==.29 &&
+       t.detour_request_.goals.back().y==0,
+       "clock catch-up cannot insert a rejected future source in retreat VERIFY");
+
+ // A fresh sample between initial rejection and replay must not erase it.
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);
+ const double received=clock;
+ const auto inject=[&](double at, double stamp, double y){
+   clock=at;ros::Time::setNow(ros::Time(clock));
+   auto sample=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+   sample->header.stamp=ros::Time(stamp);
+   sample->pose.pose.position=point(2,y,5);
+   t.IngestOdometryLocked(sample,false,"",{});
+ };
+ inject(received,received+.05,42);
+ check(t.detour_odometry_rejected_&&t.detour_human_,"first future frame revokes detour motion");
+ inject(received+.02,received+.02,.25);
+ check(!t.detour_odometry_rejected_&&t.detour_trace_.back().y==.25,"intervening healthy frame is still accepted");
+ inject(received+.06,received+.05,42);
+ const bool replay_rejected_after_replacement=t.detour_odometry_rejected_;
+ t.EnterPausedLocked();
+ inject(received+.09,received+.09,.29);
+ check(t.DetourReturn(),"a later qualified pose can start a new retreat verification");
+ deliver(Result::CLEAR);
+ check(replay_rejected_after_replacement&&t.detour_request_.goals.size()==3&&
+       t.detour_request_.goals[0].y==.29&&t.detour_request_.goals[1].y==.25&&
+       t.detour_request_.goals[2].y==0,
+       "intervening healthy frame cannot admit replay into retreat VERIFY");
+
+ // Independent rejections survive new good frames without blocking newer good input.
+ setup();
+ const double batch_start=clock;
+ inject(batch_start,batch_start+.05,42);
+ inject(batch_start+.005,batch_start+.07,43);
+ inject(batch_start+.02,batch_start+.02,.25);
+ check(!t.detour_odometry_rejected_,"a healthy source before two rejected future stamps still qualifies");
+ inject(batch_start+.08,batch_start+.05,42);
+ check(t.detour_odometry_rejected_,"first rejected stamp survives both another rejection and good input");
+ inject(batch_start+.085,batch_start+.07,43);
+ check(t.detour_odometry_rejected_,"second rejected stamp survives good input");
+ inject(batch_start+.4,batch_start+.4,.29);
+ check(!t.detour_odometry_rejected_&&t.detour_near_rejections_.ranges.empty(),
+       "fresh recovery qualifies and expired rejection entries are reclaimed");
+
+ // A burst of future stamps cannot evict still-replayable rejections.
+ setup();
+ const double burst_start=clock;
+ for(unsigned i=0;i<65;++i)inject(burst_start,burst_start+.05+.001*i,42);
+ check(t.detour_near_rejections_.ranges.size()==64,
+       "rejected stamp burst has a bounded representation");
+ inject(burst_start+.12,burst_start+.05,42);
+ check(t.detour_odometry_rejected_,"overflow cannot discard protection against replay");
+ inject(burst_start+.13,burst_start+.13,.29);
+ check(!t.detour_odometry_rejected_,"a genuinely newer qualified sample can recover after overflow");
+ inject(burst_start+.4,burst_start+.4,.29);
+ check(t.detour_near_rejections_.ranges.empty(),"overflow guard retires after its newest stamp expires");
+ auto far_future=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+ far_future->header.stamp=ros::Time(std::numeric_limits<std::uint32_t>::max(),0);
+ t.IngestOdometryLocked(far_future,false,"",{});
+ check(t.detour_odometry_rejected_,"distant future stamp is rejected without overflowing the age calculation");
+ clock+=.02;inject(clock,clock,.29);
+ check(!t.detour_odometry_rejected_,"distant future rejection does not block ordinary fresh timestamps");
+
+ // Compress two timestamp populations without letting a far outlier block recovery.
+ setup();
+ const double mixed_start=clock;
+ const auto max_source_second=std::numeric_limits<std::uint32_t>::max();
+ inject(mixed_start,max_source_second,77);
+ for(unsigned i=0;i<65;++i)inject(mixed_start,mixed_start+.05+.001*i,42);
+ t.EnterPausedLocked();
+ inject(mixed_start+.15,mixed_start+.15,.29);
+ const bool prompt_recovery=!t.detour_odometry_rejected_;
+ inject(mixed_start+.16,max_source_second,77);
+ const bool outlier_replay_rejected=t.detour_odometry_rejected_;
+ inject(mixed_start+1.,mixed_start+1.,.29);
+ const bool fresh_after_second=!t.detour_odometry_rejected_;
+ inject(mixed_start+10.,mixed_start+10.,.29);
+ check(prompt_recovery&&outlier_replay_rejected&&fresh_after_second&&!t.detour_odometry_rejected_&&
+       t.state_==Tracker::State::PAUSED&&!t.detour_have_result_,
+       "far future rejection cannot poison ordinary recovery when the near rejection store compacts");
+
+ // A distant outlier and a burst in the far store must leave the gap usable.
+ setup();
+ const double far_burst_start=clock;
+ inject(far_burst_start,max_source_second,77);
+ for(unsigned i=0;i<64;++i)inject(far_burst_start,far_burst_start+.210+.001*i,42);
+ t.EnterPausedLocked();
+ inject(far_burst_start+.15,far_burst_start+.15,.29);
+ check(!t.detour_odometry_rejected_,"far burst leaves earlier qualified input usable");
+ for(unsigned i=0;i<64;++i){
+   inject(far_burst_start+.274,far_burst_start+.210+.001*i,42);
+   check(t.detour_odometry_rejected_,"still-fresh far burst replay is rejected");
+ }
+ check(t.detour_far_rejections_.Contains(ros::Time(max_source_second,0)),
+       "far burst compaction retains the distant rejected stamp");
+ for(double elapsed : {.300,1.,10.}){
+   inject(far_burst_start+elapsed,far_burst_start+elapsed,.29);
+   check(t.DetourOdometryIsValid(ros::Time(clock)),
+         "far burst compaction must not reject qualified odometry in the gap before the outlier");
+   check(t.state_==Tracker::State::PAUSED&&!t.detour_have_result_&&t.current_index_==3,
+         "qualified odometry after far burst does not resume flight or grant clearance");
+ }
+
+ check(!t.detour_far_rejections_.Contains(ros::Time(far_burst_start+.273))&&
+       t.detour_far_rejections_.Contains(ros::Time(max_source_second,0)),
+       "expired far burst ranges retire independently of the distant rejected stamp");
+
+ // A reclaimed timestamp stays stale if ROS time rolls back.
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);
+ const double rewind_start=clock;
+ inject(rewind_start,rewind_start+.05,42);
+ inject(rewind_start+.02,rewind_start+.02,.25);
+ t.EnterPausedLocked();
+ inject(rewind_start+.3,rewind_start+.01,77);
+ check(t.detour_near_rejections_.ranges.empty(),"forward ROS time expires the rejected stamp");
+ inject(rewind_start+.06,rewind_start+.05,42);
+ const bool rolled_back_replay_rejected=t.detour_odometry_rejected_;
+ const bool remained_paused=!t.DetourReturn()&&t.state_==Tracker::State::PAUSED&&!t.detour_have_result_;
+ auto rewind_resume_request=boost::make_shared<std_srvs::Empty::Request const>();
+ auto rewind_resume_response=boost::make_shared<std_srvs::Empty::Response>();
+ auto rewind_resume_headers=boost::make_shared<ros::M_string>();
+ ros::ServiceEvent<std_srvs::Empty::Request,std_srvs::Empty::Response> rewind_resume(
+     rewind_resume_request,rewind_resume_response,rewind_resume_headers);
+ check(!t.StartServiceCallback(rewind_resume)&&t.state_==Tracker::State::PAUSED,
+       "operator Continue cannot resume while the detour input clock is rolled back");
+ // If the old code accepted Return, pause it to inspect the subsequently frozen tail.
+ if(t.state_!=Tracker::State::PAUSED)t.EnterPausedLocked();
+ inject(rewind_start+.34,rewind_start+.34,.29);
+ check(t.DetourReturn(),"qualified pose after clock recovery can initiate retreat verification");
+ deliver(Result::CLEAR);
+ check(rolled_back_replay_rejected&&remained_paused&&t.detour_request_.goals.size()==3&&
+       t.detour_request_.goals[0].y==.29&&t.detour_request_.goals[1].y==.25&&
+       t.detour_request_.goals[2].y==0,
+       "ROS rewind after reclamation cannot re-admit a replay into retreat VERIFY");
+
+ // Control ticks detect rollback even before the next Odometry callback.
+ setup();deliver(Result::CLEAR);
+ geometry_msgs::Twist rewind_command;
+ const double control_at=clock;
+ check(!t.DetourControl(ros::Time(clock),&rewind_command),"fresh original TRACK is eligible before rollback");
+ clock=control_at-.05;ros::Time::setNow(ros::Time(clock));
+ check(t.DetourControl(ros::Time(clock),&rewind_command)&&t.detour_odometry_rejected_&&
+       !t.detour_have_result_&&rewind_command.linear.x==0,
+       "control tick detects rollback without new odometry");
+ clock=control_at+.02;ros::Time::setNow(ros::Time(clock));
+ check(!t.DetourOdometryIsValid(ros::Time(clock)),"clock catch-up cannot renew the cached pose");
+ inject(clock+.02,clock+.02,.29);
+ check(!t.detour_odometry_rejected_&&!t.detour_have_result_,
+       "new qualified pose recovers input without restoring movement permission");
+
+ // PAUSED drift and coast after Return both belong to the reverse physical tail.
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);t.latest_odometry_.pose.pose.position=point(2,.3,5);tick(.02);
+ t.DetourControl(ros::Time(clock),&held);t.EnterPausedLocked();
+ t.latest_odometry_.pose.pose.position=point(2,.4,5);tick(.02);t.DetourControl(ros::Time(clock),&held);
+ check(t.DetourReturn(),"Return accepts paused physical tail");
+ const auto retreat_id=t.detour_request_.request_id;
+ t.latest_odometry_.pose.pose.position=point(2,.5,5);tick(.045);t.DetourControl(ros::Time(clock),&held);
+ check(t.DetourReturn()&&t.detour_request_.request_id==retreat_id,"repeated Return cannot reset stopping transaction");
+ deliver(Result::CLEAR,0,{},"/forward_detour",false);
+ check(t.detour_stopping_&&!t.detour_have_result_&&t.detour_request_.action==Request::VERIFY,
+       "Return preparation keeps VERIFY intent but cannot accept a motion lease before settled");
+ deliver(Result::CLEAR);
+ check(t.detour_goals_.front().y==.5&&t.detour_goals_[1].y==.4&&t.current_index_==3,
+       "reverse trace freezes only after physical stop and includes paused plus post-Return coast");
+ // A missing heartbeat after prior motion never becomes implicit clearance.
+ deliver(Result::CLEAR);tick(.25);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ check(t.detour_human_&&cmd.linear.x==0&&cmd.linear.z==0,"expired retreat evidence stops and asks human");
+ t.EnterPausedLocked();check(!t.detour_human_,"Core Pause acknowledges human-pause diagnostic latch");
+ // A certified ascent lift never uses normal Z arrival tolerance or emits XY.
+ setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+ t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
+ deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(0,0,4.5),point(1,0,4.5)});
+ deliver(Result::CLEAR);t.latest_odometry_.pose.pose.position=point(.05,.04,4.41);
+ tick(.02);held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_goal_==0&&held.linear.x==0&&held.linear.y==0,
+       "first ascent lift reaches certified height with exact zero XY despite horizontal drift");
+ tick(.02);held={};t.DetourControl(ros::Time(clock),&held);
+ check(held.linear.z>0&&held.linear.x==0&&held.linear.y==0,
+       "lift still commands upward progress inside ordinary Z arrival tolerance");
+ t.latest_odometry_.pose.pose.position=point(.05,.04,4.5);tick(.02);held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_goal_==1&&t.detour_stopping_&&!t.detour_have_result_,
+       "certified lift height requires physical stop and newer scan before lateral output");
+ t.latest_odometry_.pose.pose.position.z=4.49;tick(.045);held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
+       "loss of certified lift height while waiting stops safely before lateral movement");
+ // Slight overshoot is still above the certified floor and below the hard cap.
+ setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+ t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
+ deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(0,0,4.5),point(1,0,4.5),point(1,0,4.8)});
+ deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position.z=4.50001;tick(.02);held={};
+ t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_goal_==1&&t.detour_stopping_&&!t.detour_have_result_&&
+       held.linear.x==0&&held.linear.y==0,
+       "slight overshoot reaches the lift floor but does not authorize horizontal movement");
+ const auto overshoot_barrier=t.detour_request_.not_before;
+ for(int i=0;i<3;++i){tick(.045);held={};t.DetourControl(ros::Time(clock),&held);}
+ check(!t.detour_stopping_&&!t.detour_have_result_&&
+       t.detour_request_.not_before>overshoot_barrier&&t.detour_request_.goals.size()==2&&t.detour_request_.goals.back().z==4.8&&
+       t.detour_request_.goals.front().z==4.50001,
+       "new VERIFY checks the ascending remainder at the settled higher altitude");
+ deliver(Result::CLEAR);tick(.04);held={};t.DetourControl(ros::Time(clock),&held);
+ tick(.04);held={};t.DetourControl(ros::Time(clock),&held);
+ check(held.linear.x>0&&held.linear.z==0,
+       "fresh post-stop proof permits level travel after a slight overshoot");
+ // Height can still change after the final leg's successful VERIFY.
+ const auto prepare_ascent_handoff=[&](){
+   setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=0;
+   t.mission_waypoints_[1].z_m=4.55;
+   t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
+   deliver(Result::BLOCKED);deliver(Result::PLAN_READY,1,{point(0,0,4.5),point(1,0,4.55)});
+   deliver(Result::CLEAR);
+   t.latest_odometry_.pose.pose.position.z=4.62;tick(.02);held={};
+   t.DetourControl(ros::Time(clock),&held);
+   deliver(Result::CLEAR);
+   check(t.detour_have_result_&&t.detour_goal_==1&&t.detour_goals_.back().z==4.62,
+         "the last ascent leg is certified inside the original waypoint height tolerance");
+ };
+ prepare_ascent_handoff();
+ const auto planned_last=t.detour_goals_.back();
+ t.latest_odometry_.pose.pose.position=point(1,0,4.72);tick(.02);held={};
+ t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&!t.detour_have_result_&&t.detour_branch_&&t.detour_goal_==1&&
+       t.current_index_==0&&t.detour_goals_.back()==planned_last&&!t.detour_trace_.empty()&&
+       t.detour_trace_.back().z==4.72&&held.linear.x==0&&held.linear.y==0&&held.linear.z==0,
+       "late ascent drift requiring descent must stop before cursor or trace is released");
+ prepare_ascent_handoff();
+ t.latest_odometry_.pose.pose.position=point(1,0,4.68);tick(.02);held={};
+ t.DetourControl(ros::Time(clock),&held);
+ check(!t.detour_human_&&!t.detour_branch_&&t.current_index_==1&&
+       t.detour_request_.action==Request::TRACK,
+       "ascent still rejoins when the measured height allows original arrival without descent");
+ // A real overshoot above the start ceiling must never unlock XY.
+ setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+ t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
+ deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(0,0,4.5),point(1,0,4.5)});
+ deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position.z=5.01;tick(.02);held={};
+ t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_goal_==0&&t.detour_human_&&held.linear.x==0&&held.linear.z==0,
+       "overshoot above the start ceiling keeps the vehicle paused");
+ // Downward ascent recovery is forbidden even if the branch was valid when bound.
+ setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+ t.detour_branch_=true;t.detour_original_index_=1;t.detour_trace_={point(0,0,3),point(0,0,4)};
+ t.latest_odometry_.pose.pose.position=point(0,0,4);t.EnterPausedLocked();
+ check(!t.DetourReturn()&&t.state_==Tracker::State::PAUSED&&t.detour_human_,"ascent retreat requiring down remains paused");
+ cmd.linear.z=-.5;t.ClampProductionAscent(&cmd);check(cmd.linear.z==0,"ascent output clamps negative original Z");
+ t.latest_odometry_.pose.pose.position.z=5;cmd.linear.z=.5;t.ClampProductionAscent(&cmd);
+ check(cmd.linear.z==0,"ascent output cannot cross start cap");
+ t.latest_odometry_.pose.pose.position.z=4.96;cmd.linear.z=.5;t.ClampProductionAscent(&cmd);
+ check(cmd.linear.z>0 && .5*cmd.linear.z+1.6*cmd.linear.z*cmd.linear.z<=.04000001,
+       "approach speed budgets both configured response latency and braking before ceiling");
+
+ // Refused retreat preserves the forward continuation transaction.
+ check(!t.detour_return_,"unsafe ascent retreat is never accepted as active recovery");
+ setup();deliver(Result::BLOCKED);deliver(Result::PLAN_READY,0,{point(2,1,5),point(3,0,5)});
+ deliver(Result::CLEAR);
+ t.EnterPausedLocked();
+ auto req=boost::make_shared<std_srvs::Empty::Request const>();
+ auto res=boost::make_shared<std_srvs::Empty::Response>();
+ auto headers=boost::make_shared<ros::M_string>();
+ ros::ServiceEvent<std_srvs::Empty::Request,std_srvs::Empty::Response> start(req,res,headers);
+ check(t.StartServiceCallback(start),"Continue accepts paused production branch without injected provider");
+ check(t.detour_request_.action==Request::VERIFY&&!t.detour_request_.retreat&&!t.detour_have_result_,
+       "Continue revalidates forward remainder with fresh intent");
+ t.EnterPausedLocked();check(t.DetourReturn(),"Return starts recovery after paused branch");
+ while(t.detour_return_){
+   deliver(Result::CLEAR);
+   t.latest_odometry_.pose.pose.position=t.detour_goals_[t.detour_goal_];
+   tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);
+ }
+ check(t.state_==Tracker::State::RETURNING&&t.reverse_&&t.current_index_==2,
+       "retreat completion hands back original cursor to old Return, with no legacy-index truncation");
+ t.EnterPausedLocked();
+ check(t.StartServiceCallback(start)&&t.state_==Tracker::State::RETURNING&&t.reverse_,
+       "ordinary Return pause/Continue preserves reverse direction under production mode");
+ setup();deliver(Result::BLOCKED);
+ deliver(Result::PLAN_READY,0,{point(2,1,5.01),point(3,0,5.03)});
+ check(t.detour_human_&&!t.detour_branch_,"roof plan cannot hide a vertical temporary segment");
+ setup();deliver(Result::BLOCKED);
+ deliver(Result::PLAN_READY,2,{point(4,0,5)});
+ check(t.detour_human_&&!t.detour_branch_,"plan cannot skip beyond current stage boundary");
+
+ setup();t.detour_branch_=true;t.detour_original_index_=3;t.detour_rejoin_index_=3;
+ t.detour_trace_.clear();
+ for(unsigned i=0;i<120;++i)t.detour_trace_.push_back(point(2,.04*i,5));
+ t.latest_odometry_.pose.pose.position=t.detour_trace_.back();t.EnterPausedLocked();
+ check(t.DetourReturn(),"long retreat accepts Return");deliver(Result::CLEAR);
+ check(t.detour_goals_.size()==120&&t.detour_request_.goals.size()==32,
+       "long physical retreat streams bounded verification without discarding actual samples");
+ unsigned traversed=0;
+ while(t.detour_return_){
+   check(t.detour_request_.goals.size()<=32&&!t.detour_request_.handoff,"retreat prefix remains bounded and cannot hand off early");
+   deliver(Result::CLEAR);
+   t.latest_odometry_.pose.pose.position=t.detour_goals_[t.detour_goal_];
+   tick(.02);cmd={};t.DetourControl(ros::Time(clock),&cmd);++traversed;
+ }
+ check(traversed==120&&t.current_index_==2,"long retreat retraces every actual point before original Return");
+ t.ResetDetour();t.detour_stages_[1]=false;t.SetTaskRouteLocked({});
+ check(t.ActiveRoute().size()==4&&t.ActiveRoute().back().source_index==5,
+       "off/hover stages retain their pre-existing filtered original route");
+ std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
+ return 0;
+}catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

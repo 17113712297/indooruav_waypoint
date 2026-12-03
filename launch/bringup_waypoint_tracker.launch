@@ -17,10 +17,13 @@
   <arg name="http_patrol" default="false"/>
   <arg name="forward_obstacle_pause_config" default=""/>
   <arg name="forward_pause_cloud_frame" default=""/>
+  <arg name="forward_detour_enabled" default="false"/>
   <arg name="forward_pause_source_ros_clock" default="false"/>
   <!-- Always reset this launch-owned switch: ROS parameters outlive roslaunch. -->
   <param name="/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled"
          value="$(eval arg('forward_obstacle_pause_config') != '')" type="bool"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/forward_detour_enabled"
+         value="$(eval arg('forward_detour_enabled') and arg('forward_obstacle_pause_config') != '')" type="bool"/>
   <group if="$(eval arg('forward_obstacle_pause_config') != '')">
     <include if="$(arg http_patrol)" file="$(find indooruav_avoidance)/launch/livox_observation.launch">
       <arg name="expected_sensor_frame" value="$(arg forward_pause_cloud_frame)"/>
@@ -30,6 +33,7 @@
     <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true"/>
     <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
       <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
+      <arg name="detour_enabled" value="$(arg forward_detour_enabled)"/>
       <arg name="required" value="$(eval not arg('http_patrol'))"/>
     </include>
   </group>

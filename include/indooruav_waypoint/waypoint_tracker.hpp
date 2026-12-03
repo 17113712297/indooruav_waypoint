@@ -30,6 +30,8 @@
 #include <geometry_msgs/Twist.h>
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
+#include <indooruav_avoidance/DetourRequest.h>
+#include <indooruav_avoidance/DetourResult.h>
 #include <ros/ros.h>
 #include <std_msgs/UInt32.h>
 #include <std_srvs/Empty.h>
@@ -225,6 +227,65 @@ private:
     void AdvanceTemporaryLocked();
     bool RejectProtectedOutputLocked(const char* reason);
     bool SubmitProtectedLocked(const geometry_msgs::Twist& command);
+
+    void SetupDetour();
+    bool ProductionRoute() const;
+    bool ProductionStage() const;
+    void ResetDetour();
+    void RequestDetour(std::uint8_t action);
+    void PublishDetourRequest(const ros::Time& now);
+    void AwaitDetourStop(const ros::Time& now);
+    void DetourResult(const ros::MessageEvent<indooruav_avoidance::DetourResult const>& event);
+    void DetourHumanPause(const char* reason);
+    void PublishDetourStatus(const char* reason);
+    bool DetourControl(const ros::Time& now, geometry_msgs::Twist* command);
+    bool DetourReturn();
+    void RecordDetourPosition(const ros::Time& now, double minimum_distance = .03);
+    bool DetourOdometryIsValid(const ros::Time& now) const;
+    bool ValidateDetourOdometry(const ros::Time& now);
+    void FinishDetourReturn();
+    bool AscentRejoinHeightAllowed(double height) const;
+    void ClampProductionAscent(geometry_msgs::Twist* command);
+    void LimitDetourVelocity(geometry_msgs::Twist* command);
+    bool detour_enabled_ = false;
+    std::array<bool, 2> detour_stages_{{false,false}};
+    ros::Publisher detour_request_publisher_, detour_status_publisher_;
+    ros::Subscriber detour_result_subscriber_;
+    indooruav_avoidance::DetourRequest detour_request_;
+    indooruav_avoidance::DetourResult detour_result_;
+    bool detour_pending_ = false, detour_have_result_ = false;
+    bool detour_human_ = false, detour_return_ = false;
+    bool detour_branch_ = false, detour_rejoined_ = false;
+    std::uint64_t detour_sequence_ = 0;
+    std::size_t detour_original_index_ = 0, detour_rejoin_index_ = 0, detour_goal_ = 0;
+    std::vector<geometry_msgs::Point> detour_goals_, detour_trace_;
+    geometry_msgs::Point detour_entry_;
+    double detour_cap_ = 0.0, detour_roof_z_ = 0.0, detour_lift_z_ = 0.0;
+    bool detour_lift_complete_ = false;
+    ros::Time detour_started_, detour_stop_started_, detour_stop_stamp_;
+    geometry_msgs::Pose detour_stop_pose_;
+    bool detour_stopping_ = false, detour_return_collecting_ = false;
+    ros::Time detour_source_high_;
+    bool detour_odometry_rejected_ = false;
+    // The input clock and source rejections survive cache and mission resets.
+    ros::Time detour_ros_time_high_;
+    struct DetourRejections {
+        struct Range {
+            ros::Time first, last;
+        };
+        std::vector<Range> ranges;
+        bool Contains(const ros::Time& stamp) const;
+        void Expire(const ros::Time& time, double max_age);
+        void Remember(const ros::Time& stamp);
+    };
+    DetourRejections detour_near_rejections_, detour_far_rejections_;
+    std::string detour_map_frame_, detour_body_frame_;
+    unsigned detour_stop_samples_ = 0;
+    Phase detour_phase_ = Phase::PHASE_ROTATE;
+    double detour_yaw_ = 0.0;
+    double detour_reply_timeout_ = 1.0;
+    double detour_source_age_ = .5;
+    double detour_speed_bound_ = -1, detour_response_s_ = -1, detour_braking_m_ = -1;
 
     // 控制核心
     void RunControlStep(const ros::Time& now);

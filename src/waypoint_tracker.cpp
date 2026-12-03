@@ -115,6 +115,7 @@ WaypointTracker::WaypointTracker(std::array<indooruav_avoidance::Strategy*, 3> s
         // 仍然搭建 ROS 接口，但状态保持 IDLE
     }
 
+    SetupDetour();
     SetupRosInterfaces();
     PublishAvoidanceStatusLocked("inactive");
 
@@ -613,8 +614,9 @@ void WaypointTracker::SetupRosInterfaces() {
         const std::string detector = "/forward_obstacle_pause/";
         const std::array<std::string, 3> stages{{"climb", "roof_cruise", "descend"}};
         for (std::size_t i = 0; i < stages.size(); ++i) {
-            return_hover_stages_[i] = nh_.param(detector + "forward_pause_modes/" + stages[i],
-                                                std::string("off")) == "hover_only";
+            const auto mode = nh_.param(detector + "forward_pause_modes/" + stages[i], std::string("off"));
+            return_hover_stages_[i] = mode == "hover_only" || (mode == "stage_avoidance" &&
+                nh_.param("/indooruav_waypoint/waypoint_tracker/forward_detour_enabled", false));
         }
         nh_.param(detector + "max_source_age_s", return_scan_max_age_s_, .5);
         return_corridor_subscriber_ = nh_.subscribe("/indooruav/avoidance/forward_pause/status", 1,
@@ -677,6 +679,22 @@ void WaypointTracker::OdometryEvent(const ros::MessageEvent<nav_msgs::Odometry c
 void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& msg,
                                           bool trusted_event,const std::string& publisher,
                                           const ros::M_string& connection) {
+    // Repeated control ticks may use a source sample, but a callback cannot
+    // renew that sample's receipt lease or mutate its pose under the same stamp.
+    const auto received_at = ros::Time::now();
+    const bool detour_route = ProductionRoute();
+    const bool clock_rolled_back = detour_route && received_at < detour_ros_time_high_;
+    if (detour_route) detour_ros_time_high_ = std::max(detour_ros_time_high_, received_at);
+    const bool same_source_stamp = has_odometry_ && msg->header.stamp == latest_odometry_.header.stamp;
+    if (ProductionStage() && same_source_stamp) {
+        if (clock_rolled_back) {
+            ValidateDetourOdometry(received_at);
+            return;
+        }
+        if (*msg==latest_odometry_) return;
+        DetourHumanPause("detour_odometry_duplicate_changed");
+        return;
+    }
     memory_input_trusted_=trusted_event;
     if(!trusted_event){memory_initial_disabled_=true;memory_initial_pending_=false;}
     else {
@@ -695,8 +713,33 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
     }
     if (avoidance_input_) avoidance_input_->ObserveOdometry(msg);
     latest_odometry_ = *msg;
-    latest_odometry_stamp_ = ros::Time::now();
+    latest_odometry_stamp_ = received_at;
     has_odometry_ = true;
+    if (!same_source_stamp) detour_odometry_rejected_ = false;
+    if (detour_route) {
+        const auto source_stamp = msg->header.stamp;
+        const auto time_floor = detour_ros_time_high_;
+        const double max_age = std::min(config_.odometry_timeout_s, detour_source_age_);
+        const bool expired = source_stamp < time_floor &&
+            (time_floor.toNSec() - source_stamp.toNSec()) * 1e-9 > max_age;
+        detour_near_rejections_.Expire(time_floor, max_age);
+        detour_far_rejections_.Expire(time_floor, max_age);
+        const bool rejected_stamp = source_stamp.isZero() ||
+            detour_near_rejections_.Contains(source_stamp) || detour_far_rejections_.Contains(source_stamp);
+        detour_odometry_rejected_ = detour_odometry_rejected_ || rejected_stamp || clock_rolled_back;
+        if (ProductionStage()) {
+            detour_odometry_rejected_ = !ValidateDetourOdometry(received_at);
+            if (detour_odometry_rejected_ && !rejected_stamp && !expired) {
+                // A distant stamp has its own bounded store; it must not
+                // stretch the recent overflow range into normal odometry.
+                const bool far = source_stamp > time_floor &&
+                    (source_stamp.toNSec() - time_floor.toNSec()) * 1e-9 > max_age;
+                (far ? detour_far_rejections_ : detour_near_rejections_).Remember(source_stamp);
+            }
+            if (!detour_odometry_rejected_ && detour_branch_ && (!detour_return_ || detour_return_collecting_))
+                RecordDetourPosition(received_at);
+        }
+    }
     stale_zero_command_sent_ = false;
     PublishMemoryRouteLocked();
 }
@@ -756,6 +799,10 @@ void WaypointTracker::StopActionDoneCallback(const std_msgs::UInt32::ConstPtr& m
 
 bool WaypointTracker::CheckCruiseRequest(const std::string& task_id, const AvoidanceSettings& options,
                                          std::string* diagnostic) const {
+    if (!options.any() && ProductionRoute() && staged_waypoints_.empty()) {
+        *diagnostic = "production detour requires valid stage boundaries";
+        return false;
+    }
     if (!options.any()) {
         *diagnostic = "legacy cruise; all avoidance stages disabled";
         return true;
@@ -880,7 +927,7 @@ void WaypointTracker::PublishCruiseStageLocked() {
     const bool running = state_ == State::RUNNING;
     const bool returning = state_ == State::RETURNING || state_ == State::RETURN_ALIGN;
     const auto stage = ObservedRouteStageLocked();
-    message.stage = RouteStageName(running || returning ? stage : RouteStage::None);
+    message.stage = RouteStageName(!detour_return_ && (running || returning) ? stage : RouteStage::None);
     message.avoidance_enabled = running && cruise_progress_.enabled();
     message.avoidance_mode = indooruav_avoidance::PolicyModeName(!running ? PolicyMode::Off :
         stage == RouteStage::Ascent ? task_avoidance_.modes[0] :
@@ -892,6 +939,7 @@ void WaypointTracker::PublishCruiseStageLocked() {
 void WaypointTracker::BeginCruiseObservation(const std::string& task_id, const AvoidanceSettings& options) {
     ResetCompletionNotificationsLocked();
     ResetAvoidanceExecutionLocked();
+    ResetDetour();
     if (task_id_ != task_id) RetireTaskLocked();
     core_task_ = !task_id.empty();
     task_id_ = core_task_ ? task_id : boost::uuids::to_string(boost::uuids::random_generator()());
@@ -906,6 +954,7 @@ void WaypointTracker::BeginCruiseObservation(const std::string& task_id, const A
 }
 
 void WaypointTracker::EndCruiseObservation() {
+    ResetDetour();
     if (task_avoidance_.any()) {
         RequestProtectedHoldLocked();
         ResetAvoidanceExecutionLocked();
@@ -1018,6 +1067,16 @@ bool WaypointTracker::StartServiceCallback(
             ROS_INFO("[WaypointTracker] Already RETURN_ALIGN, keeping its yaw target.");
             return true;
         case State::PAUSED:
+            if (ProductionRoute() && !reverse_ && (detour_branch_ || detour_pending_)) {
+                if (ProductionStage() && !ValidateDetourOdometry(ros::Time::now())) return false;
+                EnterRunningLocked();
+                detour_human_ = false;
+                resume_requested_ = true;
+                RequestDetour(detour_branch_ ? indooruav_avoidance::DetourRequest::VERIFY :
+                    indooruav_avoidance::DetourRequest::TRACK);
+                PublishCruiseStageLocked();
+                return true;
+            }
             if (return_align_pending_) {
                 ResumeReturnAlignLocked();
                 PublishCruiseStageLocked();
@@ -1128,6 +1187,8 @@ bool WaypointTracker::ReturnServiceCallback(std_srvs::Empty::Request& req,
     (void)res;
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (ProductionRoute() && (detour_branch_ || detour_return_)) return DetourReturn();
+
     if (task_avoidance_.any() || protected_owned_) {
         ROS_WARN("[WaypointTracker] Return rejected: avoidance task still owns the route.");
         return false;
@@ -1200,6 +1261,14 @@ void WaypointTracker::EnterRunningLocked() {
 }
 
 void WaypointTracker::EnterPausedLocked() {
+    if (ProductionRoute() && !reverse_) {
+        if (detour_branch_ && !detour_return_) RecordDetourPosition(ros::Time::now());
+        detour_have_result_ = false;
+        detour_human_ = false;
+        detour_pending_ = true;
+        PublishZeroVelocityCommand();
+        PublishDetourStatus("paused");
+    }
     state_ = State::PAUSED;
     SuspendAvoidanceLocked();
     PublishCruiseStageLocked();
@@ -1232,7 +1301,7 @@ void WaypointTracker::EnterReturningLocked() {
     EndCruiseObservation();
     ResetCompletionNotificationsLocked();
     stop_action_pending_ = false;
-    if (waypoints_.empty()) {
+    if (ActiveRoute().empty()) {
         EnterIdleLocked();
         return;
     }
@@ -1243,8 +1312,8 @@ void WaypointTracker::EnterReturningLocked() {
     if (current_index_ > 0) {
         --current_index_;
     }
-    if (current_index_ >= waypoints_.size()) {
-        current_index_ = waypoints_.size() - 1;
+    if (current_index_ >= ActiveRoute().size()) {
+        current_index_ = ActiveRoute().size() - 1;
     }
     BuildMemoryRouteLocked();
 }
@@ -1261,7 +1330,7 @@ void WaypointTracker::ResumeReturningLocked() {
 // 转到位后再进入 RETURN_FINISHED（由它通知状态机切 Land）。
 // 返回 false 表示参数 <=0（不做额外旋转），调用方直接走 RETURN_FINISHED。
 bool WaypointTracker::EnterReturnAlignLocked() {
-    if (waypoints_.empty()) {
+    if (ActiveRoute().empty()) {
         return false;
     }
 
@@ -1272,8 +1341,8 @@ bool WaypointTracker::EnterReturnAlignLocked() {
 
     // 返航末段本来的指令朝向：反方向飞行时已翻转 180°（与 ComputeDesiredWorldVelocities 一致）
     const double base_yaw = config_.reverse_flip_yaw
-                                ? waypoints_.front().yaw_rad + kPi
-                                : waypoints_.front().yaw_rad;
+                                ? ActiveRoute().front().yaw_rad + kPi
+                                : ActiveRoute().front().yaw_rad;
     return_align_target_yaw_ = NormalizeAngleRad(base_yaw + extra_rad);
 
     return_align_pending_ = true;
@@ -1418,6 +1487,17 @@ void WaypointTracker::NotifyCompletion(State completed_state, ros::ServiceClient
 }
 
 void WaypointTracker::RunControlStep(const ros::Time& now) {
+    geometry_msgs::Twist detour_command;
+    bool detour_handled = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ProductionRoute() && !stop_action_pending_) detour_handled = DetourControl(now, &detour_command);
+    }
+    if (detour_handled) {
+        velocity_command_publisher_.publish(detour_command);
+        PublishStatus();
+        return;
+    }
     bool handling_stop = false;
     bool publish_stop_zero = false;
     {
@@ -1598,7 +1678,8 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                         const bool final_original = !reverse && !temporary && current_index_ + 1 == route.size();
                         const bool precise_arrival = temporary || boundary ||
                             (observable_boundaries_ && final_original) ||
-                            (protected_step && (final_original || ascent_rejoined_));
+                            (protected_step && (final_original || ascent_rejoined_)) ||
+                            (ProductionRoute() && detour_rejoined_);
                         if (handoff) {
                             const auto& position = latest_odometry_.pose.pose.position;
                             arrived = std::hypot(target.x_m - position.x, target.y_m - position.y)
@@ -1637,6 +1718,7 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                             if (arrived) AdvanceTemporaryLocked();
                             publish_desired_step = true;
                         } else if (arrived) {
+                            detour_rejoined_ = false;
                             const std::size_t old_index = current_index_;
                             const bool current_is_stop = route[current_index_].stop;
 
@@ -1772,6 +1854,7 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                 }
             }
         }
+        if (ProductionStage()) LimitDetourVelocity(&out_cmd);
         if (protected_step) publish_cmd = false;
     }  // unlock
 

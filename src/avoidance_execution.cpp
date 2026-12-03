@@ -46,7 +46,7 @@ double SegmentFraction(const avoidance::Point& from, const avoidance::Point& to,
 }  // namespace
 
 const std::vector<WaypointTracker::Waypoint>& WaypointTracker::ActiveRoute() const {
-    return task_avoidance_.any() ? mission_waypoints_ : waypoints_;
+    return ProductionRoute() || task_avoidance_.any() ? mission_waypoints_ : waypoints_;
 }
 
 bool WaypointTracker::CompatibleStagedRoute(const AvoidanceSettings& options,
@@ -81,6 +81,18 @@ bool WaypointTracker::AvoidanceEnabledForSource(std::size_t source_index,
 void WaypointTracker::SetTaskRouteLocked(const AvoidanceSettings& options) {
     task_avoidance_ = options;
     mission_waypoints_.clear();
+    if (ProductionRoute()) {
+        auto legacy = waypoints_.begin();
+        for (const auto& point : staged_waypoints_) {
+            while (legacy != waypoints_.end() && legacy->source_index < point.source_index) ++legacy;
+            const auto stage = point.source_index <= enter_source_index_ ? 0u :
+                point.source_index <= exit_source_index_ ? 1u : 2u;
+            if (stage < detour_stages_.size() && detour_stages_[stage]) mission_waypoints_.push_back(point);
+            else if (legacy != waypoints_.end() && legacy->source_index == point.source_index)
+                mission_waypoints_.push_back(*legacy);
+        }
+        return;
+    }
     if (!options.any()) {
         if (!last_avoidance_status_.empty()) PublishAvoidanceStatusLocked("inactive");
         return;
