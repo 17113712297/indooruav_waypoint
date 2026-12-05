@@ -893,6 +893,51 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  mavros_odometry(0,0,0,.05);
  check(zero_xyz(command_at(clock))&&t.detour_human_,"large future velocity stamp stops ascent");
 
+ ros::param::set("/forward_detour/sim_ascent_xy_correction",true);
+ t.SetupDetour();
+ t.config_.xy_arrival_tolerance_m=.1;
+ begin_continuous(4.0);
+ deliver(Result::ASCENT_CLEAR,0,{point(.07,0,4),point(0,0,4),point(.07,0,5)});
+ t.latest_odometry_.pose.pose.position.x=.07;
+ t.latest_odometry_.pose.pose.orientation.z=std::sqrt(.5);
+ t.latest_odometry_.pose.pose.orientation.w=std::sqrt(.5);
+ mavros_odometry(.05);
+ command_at(clock);
+ const auto corrected=command_at(clock+.035);
+ check(!t.detour_human_&&corrected.linear.z>0&&std::abs(corrected.linear.x)<1e-6&&
+       corrected.linear.y>.06&&corrected.linear.y<=.080001,
+       "certified correction heads toward the frozen anchor and rotates into body frame");
+ t.latest_odometry_.pose.pose.position.x=.035;
+ tick(.025);
+ auto no_xy=command_at(clock);
+ check(no_xy.linear.x==0&&no_xy.linear.y==0&&no_xy.linear.z>0&&!t.detour_human_,
+       "new position outside the short correction proof holds XY");
+ deliver(Result::ASCENT_CLEAR,0,{point(.035,0,4),point(.035,0,5)});
+ mavros_odometry(.05);
+ no_xy=command_at(clock);
+ check(no_xy.linear.x==0&&no_xy.linear.y==0&&no_xy.linear.z>0&&!t.detour_human_,
+       "vertical permission alone does not authorize any XY correction");
+ deliver(Result::ASCENT_CLEAR,0,{point(.035,0,4),point(0,0,4),point(.035,0,5)},
+         "/forward_detour",true,true,"ascent_xy_correction_hold_z");
+ mavros_odometry(.12);
+ check(zero_xyz(command_at(clock))&&!t.detour_human_,
+       "horizontal-only permission holds all axes until ascent settles");
+ tick(.035);mavros_odometry(.01);
+ t.latest_odometry_.pose.pose.position.z=3.995;
+ const auto level_correction=command_at(clock);
+ check(level_correction.linear.z==0&&std::abs(level_correction.linear.x)<1e-6&&
+       std::abs(level_correction.linear.y-.04)<1e-6&&!t.detour_human_,
+       "level correction proceeds toward the anchor after vertical settling");
+ t.latest_odometry_.pose.pose.position.x=.01;
+ tick(.025);
+ check(zero_xyz(command_at(clock))&&!t.detour_human_,"deadband holds at the anchor");
+ tick(.025);t.latest_odometry_.pose.pose.position.x=.101;
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"existing 0.10 m drift boundary still pauses");
+ begin_continuous(4.0);
+ deliver(Result::ASCENT_CLEAR,0,{point(.07,0,4),point(.03,0,4),point(.07,0,5)});
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "a correction target different from the frozen anchor cannot authorize motion");
+ std::cout<<"PASS bounded correction, no certificate, recenter settling, and hard drift boundary\n";
  std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

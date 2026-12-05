@@ -253,6 +253,7 @@ private:
     void AcceptReadyAscentVelocity(const ros::Time& now);
     void ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command);
     bool detour_scan_ascent_enabled_=false, detour_level_ascent_=false;
+    bool detour_ascent_xy_correction_enabled_=false;
     struct AscentVelocity {
         ros::Time stamp;
         double upward=0;

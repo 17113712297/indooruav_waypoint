@@ -3,6 +3,7 @@
 #include <cmath>
 #include <diagnostic_msgs/KeyValue.h>
 #include <indooruav_avoidance/RouteProgress.h>
+#include <indooruav_avoidance/ascent_xy_correction.hpp>
 
 namespace indooruav_waypoint {
 namespace {
@@ -55,6 +56,7 @@ void WaypointTracker::DetourRejections::Remember(const ros::Time& stamp) {
 void WaypointTracker::SetupDetour() {
     nh_.param("/indooruav_waypoint/waypoint_tracker/forward_detour_enabled",detour_enabled_,false);
     nh_.param("/indooruav_waypoint/waypoint_tracker/detour_scan_ascent",detour_scan_ascent_enabled_,false);
+    nh_.param("/forward_detour/sim_ascent_xy_correction",detour_ascent_xy_correction_enabled_,false);
     if (motion_output_) detour_enabled_=false; // The injected executor retains its own authority.
     if (!detour_enabled_) return;
     config_.publish_memory_route=true;
@@ -357,9 +359,14 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
     if (q.action==Request::ASCEND) {
         if (detour_have_result_&&r.source_stamp<=detour_result_.source_stamp) return;
         if (r.status==Result::ASCENT_CLEAR) {
-            if (r.goals.size()!=2 || !FinitePoint(r.goals[0]) || !FinitePoint(r.goals[1]) ||
-                r.goals[0].x!=r.goals[1].x || r.goals[0].y!=r.goals[1].y ||
-                r.goals[1].z<r.goals[0].z || r.goals[1].z>detour_cap_+1e-6) {
+            const bool correcting=detour_ascent_xy_correction_enabled_&&r.goals.size()==3;
+            if ((r.goals.size()!=2&&!correcting) || !FinitePoint(r.goals.front()) ||
+                !FinitePoint(r.goals.back()) || r.goals.front().x!=r.goals.back().x ||
+                r.goals.front().y!=r.goals.back().y || r.goals.back().z<r.goals.front().z ||
+                r.goals.back().z>detour_cap_+1e-6 ||
+                (correcting&&(!FinitePoint(r.goals[1])||
+                   std::hypot(r.goals[1].x-detour_entry_.x,r.goals[1].y-detour_entry_.y)>1e-6||
+                   std::abs(r.goals[1].z-r.goals.front().z)>1e-6))) {
                 DetourHumanPause("invalid_vertical_clearance");return;
             }
             detour_request_.handoff=false;
@@ -606,17 +613,40 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
     if (room < -1e-3) {
         DetourHumanPause("ascent_vertical_stopping_space_lost");return;
     }
-    if (room<=0 || pose.z<scan.z-1e-6) {
+    using namespace indooruav_avoidance::spatial;
+    const bool correcting=detour_ascent_xy_correction_enabled_&&detour_result_.goals.size()==3;
+    const bool hold_z=correcting&&detour_result_.reason==kAscentXYHoldZReason;
+    if (room<=0 || (!hold_z&&pose.z<scan.z-1e-6)) {
         detour_previous_ascent_cmd_=0;
         if (room<=0 && ceiling<detour_cap_-.002) DetourHumanPause("ascent_clearance_boundary_reached");
         return;
     }
-    const double target=std::min(kAscentCommandLimitMps,budget.SpeedForDistance(room,age));
-    double dt=last_control_time_.isZero()?0.0:(now-last_control_time_).toSec();
-    if (dt<0||dt>kMaxStepDtSeconds) {dt=0;ResetLimiters();}
-    last_control_time_=now;
-    command->linear.z=std::max(0.,std::min(target,z_limiter_.Update(target,dt)));
-    detour_previous_ascent_cmd_=command->linear.z;
+    if (hold_z) {
+        z_limiter_.Reset();
+        detour_previous_ascent_cmd_=0;
+        last_control_time_=now;
+        // The horizontal-only grant is local to the certified height. Wait
+        // for measured vertical speed to settle before moving XY.
+        if (std::abs(measured.upward)>kAscentXYHoldZSpeedMps||
+            std::abs(pose.z-scan.z)>kAscentXYCorrectionPoseSlackM) return;
+    } else {
+        const double target=std::min(kAscentCommandLimitMps,budget.SpeedForDistance(room,age));
+        double dt=last_control_time_.isZero()?0.0:(now-last_control_time_).toSec();
+        if (dt<0||dt>kMaxStepDtSeconds) {dt=0;ResetLimiters();}
+        last_control_time_=now;
+        command->linear.z=std::max(0.,std::min(target,z_limiter_.Update(target,dt)));
+        detour_previous_ascent_cmd_=command->linear.z;
+    }
+    const double dx=detour_entry_.x-pose.x,dy=detour_entry_.y-pose.y;
+    const double error=std::hypot(dx,dy);
+    if (correcting&&error>kAscentXYCorrectionDeadbandM&&
+        std::hypot(pose.x-scan.x,pose.y-scan.y)<=kAscentXYCorrectionPoseSlackM) {
+        const double correction_speed=std::min(kAscentXYCorrectionSpeedMps,
+            kAscentXYCorrectionGain*(error-kAscentXYCorrectionDeadbandM));
+        const double yaw=GetYawFromQuaternion(latest_odometry_.pose.pose.orientation);
+        TransformWorldFluVelocityToBodyFlu(correction_speed*dx/error,correction_speed*dy/error,yaw,
+            &command->linear.x,&command->linear.y);
+    }
 }
 
 bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* command) {
