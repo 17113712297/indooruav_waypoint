@@ -237,6 +237,7 @@ private:
     void PublishDetourRequest(const ros::Time& now);
     void AwaitDetourStop(const ros::Time& now);
     void DetourResult(const ros::MessageEvent<indooruav_avoidance::DetourResult const>& event);
+    void ApplyDetourResultLocked(const indooruav_avoidance::DetourResult& result, const ros::Time& now);
     void DetourHumanPause(const char* reason);
     void PublishDetourStatus(const char* reason);
     bool DetourControl(const ros::Time& now, geometry_msgs::Twist* command);
@@ -259,6 +260,8 @@ private:
     ros::Subscriber detour_result_subscriber_;
     indooruav_avoidance::DetourRequest detour_request_;
     indooruav_avoidance::DetourResult detour_result_;
+    indooruav_avoidance::DetourResult::ConstPtr deferred_detour_result_;
+    ros::SteadyTime deferred_detour_deadline_;
     bool detour_pending_ = false, detour_have_result_ = false;
     bool detour_human_ = false, detour_return_ = false;
     bool detour_branch_ = false, detour_rejoined_ = false;

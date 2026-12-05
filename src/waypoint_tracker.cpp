@@ -1265,6 +1265,7 @@ void WaypointTracker::EnterPausedLocked() {
     if (ProductionRoute() && !reverse_) {
         if (detour_branch_ && !detour_return_) RecordDetourPosition(ros::Time::now());
         detour_have_result_ = false;
+        deferred_detour_result_.reset();
         detour_human_ = false;
         detour_pending_ = true;
         PublishZeroVelocityCommand();

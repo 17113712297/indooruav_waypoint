@@ -97,6 +97,7 @@ void WaypointTracker::ResetDetour() {
     detour_branch_=detour_rejoined_=detour_stopping_=detour_return_collecting_=false;
     detour_stop_samples_=0;detour_stop_stamp_=ros::Time();detour_source_high_=ros::Time();
     detour_request_={};detour_result_={};detour_lift_complete_=false;
+    deferred_detour_result_.reset();
     detour_goals_.clear();detour_trace_.clear();detour_goal_=0;
     detour_level_ascent_=false;detour_ascent_pose_stamp_=ros::Time();detour_ascent_speed_=0;
     detour_previous_ascent_cmd_=0;
@@ -105,6 +106,7 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     PublishZeroVelocityCommand();
     ResetLimiters();last_control_time_=ros::Time();
     detour_have_result_=false;detour_pending_=true;
+    deferred_detour_result_.reset();
     const auto now=ros::Time::now();
     detour_started_=now;
     detour_stopping_=action==Request::PLAN||action==Request::VERIFY||action==Request::ASCEND;
@@ -280,18 +282,45 @@ void WaypointTracker::PublishDetourStatus(const char* reason) {
 }
 void WaypointTracker::DetourHumanPause(const char* reason) {
     detour_human_=true;detour_have_result_=false;resume_requested_=false;
+    deferred_detour_result_.reset();
     PublishZeroVelocityCommand();ResetLimiters();last_control_time_=ros::Time();
     PublishDetourStatus(reason);
 }
 void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!ProductionStage() || !detour_pending_ || detour_human_ || detour_stopping_ || state_!=State::RUNNING) return;
-    const auto& r=*event.getMessage();const auto& q=detour_request_;
+    const auto response=event.getMessage();
+    const auto& r=*response;const auto& q=detour_request_;
     const auto headers=event.getConnectionHeaderPtr();
     if (!headers || headers->find("callerid")==headers->end() || headers->at("callerid")!="/forward_detour") return;
     if (r.task_id!=q.task_id||r.run_revision!=q.run_revision||r.route_revision!=q.route_revision||
         r.path_version!=q.path_version||r.request_id!=q.request_id||r.segment_index!=q.segment_index||r.stage!=q.stage) return;
     const auto now=ros::Time::now();
+    if (deferred_detour_result_) {
+        if (r==*deferred_detour_result_) return;
+        DetourHumanPause("conflicting_result_while_waiting_for_sim_clock");
+        return;
+    }
+    constexpr double kSimClockGapSeconds=.02;
+    if (ros::Time::isSimTime() && !now.isZero() && now>=detour_ros_time_high_ &&
+        r.header.stamp>now && (r.header.stamp-now).toSec()<=kSimClockGapSeconds &&
+        r.source_stamp>q.not_before && r.source_stamp<=r.header.stamp &&
+        r.valid_until>r.header.stamp &&
+        (r.valid_until-r.source_stamp).toSec()<=detour_source_age_+.001) {
+        // ROS time reaches the timestamp before the result can authorize motion.
+        deferred_detour_result_=response;
+        deferred_detour_deadline_=ros::SteadyTime::now()+ros::WallDuration(config_.odometry_timeout_s);
+        PublishZeroVelocityCommand();
+        ResetLimiters();
+        ROS_DEBUG_STREAM("Deferred detour result until /clock reaches " << r.header.stamp
+                         << " (receiver clock " << now << ")");
+        return;
+    }
+    ApplyDetourResultLocked(r,now);
+}
+
+void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& now) {
+    const auto& q=detour_request_;
     if (r.header.stamp.isZero()||r.header.stamp>now||r.source_stamp<=q.not_before||
         r.source_stamp>r.header.stamp||r.valid_until<=now||
         (now-r.source_stamp).toSec()>detour_source_age_ ||
@@ -547,6 +576,18 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         cruise_progress_.stage()==RouteStage::Ascent &&
         latest_odometry_.pose.pose.position.z<detour_lift_z_-1e-6) {
         DetourHumanPause("detour_lift_height_lost");return true;
+    }
+    if (deferred_detour_result_) {
+        if (ros::SteadyTime::now()>=deferred_detour_deadline_) {
+            DetourHumanPause("sim_clock_catchup_timeout");
+            return true;
+        }
+        if (now<deferred_detour_result_->header.stamp) return true;
+        auto response=std::move(deferred_detour_result_);
+        const auto request_id=detour_request_.request_id;
+        ApplyDetourResultLocked(*response,now);
+        if (detour_human_ || request_id!=detour_request_.request_id) return true;
+        ROS_DEBUG_STREAM("Handled deferred detour result for request " << request_id << " at " << now);
     }
     if (detour_stopping_) {PublishDetourRequest(now);AwaitDetourStop(now);return true;}
     PublishDetourRequest(now);

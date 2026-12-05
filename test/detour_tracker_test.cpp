@@ -85,6 +85,56 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    t.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
  };
  const auto point=[](double x,double y,double z){geometry_msgs::Point p;p.x=x;p.y=y;p.z=z;return p;};
+ const auto send_clock_result=[&](double stamp,double source,double valid_until,
+                                   const std::string& task,const std::string& sender,std::uint8_t status){
+   const auto q=t.detour_request_;
+   auto r=boost::make_shared<Result>();
+   r->task_id=task;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
+   r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
+   r->header.stamp=ros::Time(stamp);r->source_stamp=ros::Time(source);
+   r->valid_until=ros::Time(valid_until);r->status=status;
+   auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]=sender;
+   t.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
+ };
+ const auto clock_reply=[&](double future,double lease=.20){
+   send_clock_result(clock+future,clock-.005,clock+lease,t.task_id_,"/forward_detour",Result::CLEAR);
+ };
+ geometry_msgs::Twist clock_cmd;
+ setup();tick(.02);clock_reply(.003);
+ check(!t.detour_human_&&!t.detour_have_result_&&t.DetourControl(ros::Time(clock),&clock_cmd)&&
+       clock_cmd.linear.x==0,"3 ms future TRACK must wait without clearance or human pause");
+ tick(.004);
+ check(!t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_have_result_&&!t.detour_human_,
+       "clock catch-up must accept the same live TRACK result");
+ setup();tick(.02);clock_reply(.003,.006);tick(.008);
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_human_&&!t.detour_have_result_,
+       "result expired while waiting must never authorize motion");
+ setup();tick(.02);
+ send_clock_result(clock+.003,clock-.005,clock+.20,"different-task","/forward_detour",Result::CLEAR);
+ send_clock_result(clock+.003,clock-.005,clock+.20,t.task_id_,"/wrong_detector",Result::CLEAR);
+ tick(.004);
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&!t.detour_human_&&!t.detour_have_result_,
+       "wrong task and wrong publisher remain ignored after catch-up");
+ setup();tick(.02);clock_reply(.003);t.RequestDetour(Request::TRACK);tick(.004);
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&!t.detour_human_&&!t.detour_have_result_,
+       "new request must discard the prior queued result");
+ setup();deliver(Result::CLEAR);tick(.02);clock_reply(.003);
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&clock_cmd.linear.x==0,
+       "a queued result must hold even when prior clearance has time remaining");
+ tick(.004);
+ check(!t.DetourControl(ros::Time(clock),&clock_cmd)&&!t.detour_human_,"fresh TRACK returns after catch-up");
+ setup();tick(.02);clock_reply(.05);
+ check(t.detour_human_&&!t.detour_have_result_,"far future TRACK must still be rejected");
+ setup();tick(.02);clock_reply(.003);t.deferred_detour_deadline_=ros::SteadyTime::now();
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_human_&&!t.detour_have_result_,
+       "no catch-up before steady deadline holds and reports human pause");
+ setup();tick(.02);
+ send_clock_result(clock+.003,clock-.005,clock+.20,t.task_id_,"/forward_detour",Result::BLOCKED);
+ tick(.004);
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_request_.action==Request::PLAN&&
+       !t.detour_have_result_,"held obstacle result still starts PLAN after catch-up");
+ setup();tick(.02);clock_reply(.003);t.EnterPausedLocked();tick(.004);
+ check(!t.deferred_detour_result_&&!t.detour_have_result_,"operator pause cancels a queued result");
  // Source validity must gate ordinary TRACK output, before any branch exists.
  geometry_msgs::Twist source_cmd;
  const auto source_fault=[&](const char* reason){
