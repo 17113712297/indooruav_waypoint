@@ -1,6 +1,7 @@
 #include "indooruav_waypoint/waypoint_tracker.hpp"
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <diagnostic_msgs/KeyValue.h>
 #include <indooruav_avoidance/RouteProgress.h>
 #include <indooruav_avoidance/ascent_xy_correction.hpp>
@@ -83,6 +84,19 @@ void WaypointTracker::SetupDetour() {
     detour_ascent_stop_.speed=detector_speed>0?std::min(braking_base,detector_speed):braking_base;
     detour_ascent_stop_.control_period=1/config_.control_rate_hz;
     detour_ascent_stop_.acceleration=config_.z_limits.a_max;
+    if (detour_scan_ascent_enabled_&&detour_stages_[0]&&detour_ascent_xy_correction_enabled_) {
+        nh_.param("/forward_detour/ascent_xy_pause_distance_m",detour_ascent_xy_pause_distance_m_,
+            indooruav_avoidance::spatial::kDefaultAscentXYPauseDistanceM);
+        if (!std::isfinite(config_.xy_arrival_tolerance_m)||config_.xy_arrival_tolerance_m<=0||
+            !std::isfinite(detour_ascent_xy_pause_distance_m_)||
+            detour_ascent_xy_pause_distance_m_<=config_.xy_arrival_tolerance_m)
+            throw std::runtime_error("invalid_ascent_xy_pause_distance");
+        if (!std::isfinite(config_.xy_speed_mps)||config_.xy_speed_mps<=0||
+            !std::isfinite(detector_speed)||config_.xy_speed_mps>detector_speed)
+            throw std::runtime_error("invalid_ascent_xy_correction_budget");
+        ROS_INFO_STREAM("ASCENT_XY_CONFIG tracker speed_cap_mps="<<config_.xy_speed_mps
+            <<" deadband_m="<<config_.xy_arrival_tolerance_m<<" pause_distance_m="<<detour_ascent_xy_pause_distance_m_);
+    }
     if (detour_scan_ascent_enabled_&&detour_stages_[0]) {
         const auto topic=nh_.param<std::string>(
             "/indooruav_waypoint/waypoint_tracker/ascend_mavros_odometry_topic",
@@ -590,7 +604,9 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
     const auto& pose=latest_odometry_.pose.pose.position;
     const auto stamp=latest_odometry_.header.stamp;
     const auto& scan=detour_result_.goals.front();
-    if (std::hypot(pose.x-detour_entry_.x,pose.y-detour_entry_.y)>config_.xy_arrival_tolerance_m) {
+    const double dx=detour_entry_.x-pose.x,dy=detour_entry_.y-pose.y;
+    const double error=std::hypot(dx,dy);
+    if (!detour_ascent_xy_correction_enabled_&&error>config_.xy_arrival_tolerance_m) {
         DetourHumanPause("ascent_vertical_pose_invalid");return;
     }
     AcceptReadyAscentVelocity(now);
@@ -637,12 +653,10 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
         command->linear.z=std::max(0.,std::min(target,z_limiter_.Update(target,dt)));
         detour_previous_ascent_cmd_=command->linear.z;
     }
-    const double dx=detour_entry_.x-pose.x,dy=detour_entry_.y-pose.y;
-    const double error=std::hypot(dx,dy);
-    if (correcting&&error>kAscentXYCorrectionDeadbandM&&
+    if (correcting&&error>config_.xy_arrival_tolerance_m&&
         std::hypot(pose.x-scan.x,pose.y-scan.y)<=kAscentXYCorrectionPoseSlackM) {
-        const double correction_speed=std::min(kAscentXYCorrectionSpeedMps,
-            kAscentXYCorrectionGain*(error-kAscentXYCorrectionDeadbandM));
+        const double correction_speed=std::min(config_.xy_speed_mps,
+            kAscentXYCorrectionGain*(error-config_.xy_arrival_tolerance_m));
         const double yaw=GetYawFromQuaternion(latest_odometry_.pose.pose.orientation);
         TransformWorldFluVelocityToBodyFlu(correction_speed*dx/error,correction_speed*dy/error,yaw,
             &command->linear.x,&command->linear.y);
@@ -670,6 +684,12 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         cruise_progress_.stage()==RouteStage::Ascent &&
         latest_odometry_.pose.pose.position.z<detour_lift_z_-1e-6) {
         DetourHumanPause("detour_lift_height_lost");return true;
+    }
+    if (detour_ascent_xy_correction_enabled_&&!detour_stopping_&&detour_request_.action==Request::ASCEND) {
+        const auto& p=latest_odometry_.pose.pose.position;
+        if (std::hypot(p.x-detour_entry_.x,p.y-detour_entry_.y)>=detour_ascent_xy_pause_distance_m_) {
+            DetourHumanPause("ascent_vertical_pose_invalid");return true;
+        }
     }
     if (deferred_detour_result_) {
         if (ros::SteadyTime::now()>=deferred_detour_deadline_) {

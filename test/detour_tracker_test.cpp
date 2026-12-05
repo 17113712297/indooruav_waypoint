@@ -894,50 +894,81 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(zero_xyz(command_at(clock))&&t.detour_human_,"large future velocity stamp stops ascent");
 
  ros::param::set("/forward_detour/sim_ascent_xy_correction",true);
- t.SetupDetour();
- t.config_.xy_arrival_tolerance_m=.1;
- begin_continuous(4.0);
- deliver(Result::ASCENT_CLEAR,0,{point(.07,0,4),point(0,0,4),point(.07,0,5)});
- t.latest_odometry_.pose.pose.position.x=.07;
- t.latest_odometry_.pose.pose.orientation.z=std::sqrt(.5);
- t.latest_odometry_.pose.pose.orientation.w=std::sqrt(.5);
- mavros_odometry(.05);
- command_at(clock);
- const auto corrected=command_at(clock+.035);
+ ros::param::set("/forward_detour/risk_speed_bound_mps",1.12);
+ const std::string waypoint_params="/indooruav_waypoint/waypoint_tracker/parameters/";
+ const auto set_cruise_horizontal=[&](double speed,double arrival) {
+   ros::param::set(waypoint_params+"xy_speed_mps",speed);
+   ros::param::set(waypoint_params+"xy_arrival_tolerance_m",arrival);
+   t.LoadParameters(t.pnh_);
+   t.SetupDetour();
+ };
+ const auto prepare_correction=[&](double x) {
+   begin_continuous(4.0);
+   deliver(Result::ASCENT_CLEAR,0,{point(x,0,4),point(0,0,4),point(x,0,5)});
+   t.latest_odometry_.pose.pose.position.x=x;
+   t.latest_odometry_.pose.pose.orientation.z=std::sqrt(.5);
+   t.latest_odometry_.pose.pose.orientation.w=std::sqrt(.5);
+   mavros_odometry(.05);
+   command_at(clock);
+   return command_at(clock+.035);
+ };
+ set_cruise_horizontal(.65,.10);
+ const auto inside=prepare_correction(.10);
+ check(!t.detour_human_&&inside.linear.z>0&&inside.linear.x==0&&inside.linear.y==0,
+       "normal cruise arrival tolerance is the inclusive no-correction boundary");
+ const auto corrected=prepare_correction(.14);
  check(!t.detour_human_&&corrected.linear.z>0&&std::abs(corrected.linear.x)<1e-6&&
-       corrected.linear.y>.06&&corrected.linear.y<=.080001,
-       "certified correction heads toward the frozen anchor and rotates into body frame");
- t.latest_odometry_.pose.pose.position.x=.035;
+       std::abs(corrected.linear.y-.08)<1e-6,
+       "over 0.10 m the proportional command goes toward the frozen anchor");
+ t.latest_odometry_.pose.pose.position.x=.18;
  tick(.025);
  auto no_xy=command_at(clock);
  check(no_xy.linear.x==0&&no_xy.linear.y==0&&no_xy.linear.z>0&&!t.detour_human_,
        "new position outside the short correction proof holds XY");
- deliver(Result::ASCENT_CLEAR,0,{point(.035,0,4),point(.035,0,5)});
+ deliver(Result::ASCENT_CLEAR,0,{point(.18,0,4),point(.18,0,5)});
  mavros_odometry(.05);
  no_xy=command_at(clock);
  check(no_xy.linear.x==0&&no_xy.linear.y==0&&no_xy.linear.z>0&&!t.detour_human_,
        "vertical permission alone does not authorize any XY correction");
- deliver(Result::ASCENT_CLEAR,0,{point(.035,0,4),point(0,0,4),point(.035,0,5)},
+ deliver(Result::ASCENT_CLEAR,0,{point(.18,0,4),point(0,0,4),point(.18,0,5)},
          "/forward_detour",true,true,"ascent_xy_correction_hold_z");
  mavros_odometry(.12);
  check(zero_xyz(command_at(clock))&&!t.detour_human_,
        "horizontal-only permission holds all axes until ascent settles");
- tick(.035);mavros_odometry(.01);
- t.latest_odometry_.pose.pose.position.z=3.995;
+ tick(.035);mavros_odometry(.01);t.latest_odometry_.pose.pose.position.z=3.995;
  const auto level_correction=command_at(clock);
  check(level_correction.linear.z==0&&std::abs(level_correction.linear.x)<1e-6&&
-       std::abs(level_correction.linear.y-.04)<1e-6&&!t.detour_human_,
+       std::abs(level_correction.linear.y-.16)<1e-6&&!t.detour_human_,
        "level correction proceeds toward the anchor after vertical settling");
- t.latest_odometry_.pose.pose.position.x=.01;
- tick(.025);
- check(zero_xyz(command_at(clock))&&!t.detour_human_,"deadband holds at the anchor");
- tick(.025);t.latest_odometry_.pose.pose.position.x=.101;
- check(zero_xyz(command_at(clock))&&t.detour_human_,"existing 0.10 m drift boundary still pauses");
+ tick(.025);t.latest_odometry_.pose.pose.position.x=.30;
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"the default 0.30 m drift boundary pauses");
  begin_continuous(4.0);
- deliver(Result::ASCENT_CLEAR,0,{point(.07,0,4),point(.03,0,4),point(.07,0,5)});
+ deliver(Result::ASCENT_CLEAR,0,{point(.14,0,4),point(.03,0,4),point(.14,0,5)});
  check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
        "a correction target different from the frozen anchor cannot authorize motion");
- std::cout<<"PASS bounded correction, no certificate, recenter settling, and hard drift boundary\n";
+
+ set_cruise_horizontal(.20,.10);
+ const auto limited=prepare_correction(.24);
+ check(!t.detour_human_&&std::abs(limited.linear.y-.20)<1e-6,
+       "lower current cruise speed also lowers the correction cap");
+ ros::param::set("/forward_detour/ascent_xy_pause_distance_m",.24);
+ set_cruise_horizontal(.65,.12);
+ const auto updated_gate=prepare_correction(.11);
+ check(!t.detour_human_&&updated_gate.linear.y==0&&updated_gate.linear.z>0,
+       "the ASCEND deadband follows the ordinary cruise tolerance when configured");
+ const auto under_configured=prepare_correction(.23);
+ check(!t.detour_human_&&under_configured.linear.y>0,
+       "correction works below the configured 0.24 m pause distance");
+ tick(.025);t.latest_odometry_.pose.pose.position.x=.24;
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"the configured 0.24 m boundary pauses");
+ begin_continuous(4.0);
+ for(int i=0;i<3;++i) {
+   tick(.045);check(zero_xyz(command_at(clock)),"holds at start before the permit");
+ }
+ check(!t.detour_stopping_&&!t.detour_have_result_,"ascent is waiting for clearance");
+ tick(.025);t.latest_odometry_.pose.pose.position.x=.245;
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"the hard boundary also holds while waiting for clearance");
+ std::cout<<"PASS shared cruise XY limits, proportional return, and configurable ascent pause distance\n";
  std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

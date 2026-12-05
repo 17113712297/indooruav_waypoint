@@ -254,6 +254,7 @@ private:
     void ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command);
     bool detour_scan_ascent_enabled_=false, detour_level_ascent_=false;
     bool detour_ascent_xy_correction_enabled_=false;
+    double detour_ascent_xy_pause_distance_m_=0.;
     struct AscentVelocity {
         ros::Time stamp;
         double upward=0;
