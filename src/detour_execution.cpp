@@ -8,6 +8,8 @@ namespace indooruav_waypoint {
 namespace {
 using Request = indooruav_avoidance::DetourRequest;
 using Result = indooruav_avoidance::DetourResult;
+// Fixed command cap for the isolated simulator run.
+constexpr double kAscentCommandLimitMps = .30;
 template<class Point> bool FinitePoint(const Point& p) {
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
 }
@@ -75,7 +77,7 @@ void WaypointTracker::SetupDetour() {
     detour_ascent_stop_.acceleration=config_.z_limits.a_max;
     if (detour_scan_ascent_enabled_)
         ROS_INFO_STREAM("ASCENT_STOP tracker configured="<<detour_ascent_stop_.Valid()
-            <<" speed_mps="<<detour_ascent_stop_.speed<<" distance_m="<<detour_ascent_stop_.braking_distance
+            <<" speed_mps="<<detour_ascent_stop_.speed<<" command_cap_mps="<<kAscentCommandLimitMps<<" distance_m="<<detour_ascent_stop_.braking_distance
             <<" response_s="<<detour_ascent_stop_.response<<" period_s="<<detour_ascent_stop_.control_period
             <<" acceleration_mps2="<<detour_ascent_stop_.acceleration);
     detour_reply_timeout_=std::max(1.0,2.0*detour_source_age_);
@@ -560,7 +562,7 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
         if (room<=0 && ceiling<detour_cap_-.002) DetourHumanPause("ascent_clearance_boundary_reached");
         return;
     }
-    const double target=budget.SpeedForDistance(room,age);
+    const double target=std::min(kAscentCommandLimitMps,budget.SpeedForDistance(room,age));
     double dt=last_control_time_.isZero()?0.0:(now-last_control_time_).toSec();
     if (dt<0||dt>kMaxStepDtSeconds) {dt=0;ResetLimiters();}
     last_control_time_=now;

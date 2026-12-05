@@ -756,6 +756,28 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  t.ResetDetour();t.detour_stages_[1]=false;t.SetTaskRouteLocked({});
  check(t.ActiveRoute().size()==4&&t.ActiveRoute().back().source_index==5,
        "off/hover stages retain their pre-existing filtered original route");
+ // A lower ascent command target must leave the original stopping bound intact.
+ ros::param::set("/indooruav_waypoint/waypoint_tracker/detour_scan_ascent", true);
+ t.config_.z_speed_mps=.35;
+ t.config_.z_limits.v_max=.35;
+ t.z_limiter_.SetLimits(t.config_.z_limits);
+ t.SetupDetour();
+ check(std::abs(t.detour_ascent_stop_.speed-.35)<1e-9,"stopping speed bound must remain 0.35 m/s");
+ begin_continuous(4.0);
+ double peak_cmd=0;
+ for (int i=0;i<55;++i) {
+   deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+   peak_cmd=std::max(peak_cmd,command_at(clock).linear.z);
+ }
+ std::cout<<"ASCENT_LIMIT peak_cmd_mps="<<peak_cmd<<" stop_bound_mps="<<t.detour_ascent_stop_.speed<<"\n";
+ check(peak_cmd<=.300001&&peak_cmd>=.299,"continuous ascent command must reach and stay within 0.30 m/s");
+ t.latest_odometry_.twist.twist.linear.z=.32;
+ check(command_at(clock+.01).linear.z>0&&!t.detour_human_,
+       "measured 0.32 m/s may continue within the 0.35 m/s stop bound");
+ t.latest_odometry_.twist.twist.linear.z=.353;
+ check(zero_xyz(command_at(clock+.01))&&t.detour_human_,
+       "measured 0.353 m/s must still trigger the original 0.35 m/s stop bound");
+ std::cout<<"PASS measured overspeed stops even with reduced command limit\n";
  std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
