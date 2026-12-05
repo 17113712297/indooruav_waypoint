@@ -31,6 +31,7 @@
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
 #include <indooruav_avoidance/DetourRequest.h>
+#include <indooruav_avoidance/ascent_stop.hpp>
 #include <indooruav_avoidance/DetourResult.h>
 #include <ros/ros.h>
 #include <std_msgs/UInt32.h>
@@ -250,7 +251,8 @@ private:
     void ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command);
     bool detour_scan_ascent_enabled_=false, detour_level_ascent_=false;
     ros::Time detour_ascent_pose_stamp_;
-    double detour_ascent_pose_z_=0, detour_ascent_speed_=0;
+    double detour_ascent_pose_z_=0, detour_ascent_speed_=0, detour_previous_ascent_cmd_=0;
+    indooruav_avoidance::spatial::AscentStopBudget detour_ascent_stop_;
     bool detour_enabled_ = false;
     std::array<bool, 2> detour_stages_{{false,false}};
     ros::Publisher detour_request_publisher_, detour_status_publisher_;

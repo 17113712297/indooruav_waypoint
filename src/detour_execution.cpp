@@ -65,6 +65,19 @@ void WaypointTracker::SetupDetour() {
     nh_.param("/forward_obstacle_pause/risk_speed_bound_mps", detour_speed_bound_, -1.0);
     nh_.param("/forward_obstacle_pause/risk_latency_s", detour_response_s_, -1.0);
     nh_.param("/forward_obstacle_pause/risk_braking_distance_m", detour_braking_m_, -1.0);
+    nh_.param("/forward_detour/detour_ascent_braking_distance_m",
+              detour_ascent_stop_.braking_distance,-1.);
+    nh_.param("/forward_detour/risk_latency_s",detour_ascent_stop_.response,-1.);
+    double detector_speed=0;
+    nh_.param("/forward_detour/risk_speed_bound_mps",detector_speed,-1.);
+    detour_ascent_stop_.speed=std::min(config_.z_speed_mps,detector_speed);
+    detour_ascent_stop_.control_period=1/config_.control_rate_hz;
+    detour_ascent_stop_.acceleration=config_.z_limits.a_max;
+    if (detour_scan_ascent_enabled_)
+        ROS_INFO_STREAM("ASCENT_STOP tracker configured="<<detour_ascent_stop_.Valid()
+            <<" speed_mps="<<detour_ascent_stop_.speed<<" distance_m="<<detour_ascent_stop_.braking_distance
+            <<" response_s="<<detour_ascent_stop_.response<<" period_s="<<detour_ascent_stop_.control_period
+            <<" acceleration_mps2="<<detour_ascent_stop_.acceleration);
     detour_reply_timeout_=std::max(1.0,2.0*detour_source_age_);
     detour_request_publisher_=nh_.advertise<Request>("/indooruav/avoidance/detour/request",1,false);
     detour_status_publisher_=nh_.advertise<diagnostic_msgs::DiagnosticArray>(
@@ -86,6 +99,7 @@ void WaypointTracker::ResetDetour() {
     detour_request_={};detour_result_={};detour_lift_complete_=false;
     detour_goals_.clear();detour_trace_.clear();detour_goal_=0;
     detour_level_ascent_=false;detour_ascent_pose_stamp_=ros::Time();detour_ascent_speed_=0;
+    detour_previous_ascent_cmd_=0;
 }
 void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     PublishZeroVelocityCommand();
@@ -214,6 +228,7 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
         detour_ascent_pose_stamp_=stamp;
         detour_ascent_pose_z_=pose.position.z;
         detour_ascent_speed_=speed;
+        detour_previous_ascent_cmd_=0;
     }
     if (detour_request_.action == Request::VERIFY && !detour_return_ && detour_lift_complete_) {
         // Only a measured stop can raise the altitude of the remaining ascent.
@@ -485,31 +500,30 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
         detour_ascent_speed_=std::max(0.,(pose.z-detour_ascent_pose_z_)/elapsed);
         detour_ascent_pose_z_=pose.z;detour_ascent_pose_stamp_=stamp;
     }
-    const double speed=std::max(detour_ascent_speed_,std::hypot(std::hypot(measured.x,measured.y),measured.z));
-    if (!std::isfinite(detour_response_s_)||detour_response_s_<=0||
-        !std::isfinite(detour_braking_m_)||detour_braking_m_<=0||
-        !std::isfinite(detour_speed_bound_)||detour_speed_bound_<=0||
-        !std::isfinite(config_.z_limits.a_max)||config_.z_limits.a_max<=0||
-        !std::isfinite(config_.control_rate_hz)||config_.control_rate_hz<=0||
-        !std::isfinite(speed)||speed>detour_speed_bound_) {
+    const double measured_speed=std::max(detour_ascent_speed_,
+        std::hypot(std::hypot(measured.x,measured.y),measured.z));
+    const double speed=std::max(measured_speed,detour_previous_ascent_cmd_);
+    const auto& budget=detour_ascent_stop_;
+    if (!budget.Valid()||!std::isfinite(speed)||speed>budget.speed) {
         DetourHumanPause("ascent_stopping_bound_invalid");return;
     }
     const double ceiling=std::min(detour_cap_,detour_result_.goals.back().z);
-    const double deceleration=std::min(config_.z_limits.a_max,
-        detour_speed_bound_*detour_speed_bound_/(2*detour_braking_m_));
-    const double response=detour_response_s_+1/config_.control_rate_hz+(now-stamp).toSec();
     const double room=ceiling-pose.z-1e-3;
-    if (room < -1e-3 ||
-        speed*response+speed*speed/(2*deceleration)>std::max(room,0.)+1e-6) {
+    const double age=(now-stamp).toSec();
+    if (room < -1e-3 || budget.Distance(speed,age)>std::max(room,0.)+1e-6) {
         DetourHumanPause("ascent_vertical_stopping_space_lost");return;
     }
-    if (room<=0 || pose.z<scan.z-1e-6) return;
-    const double allowed=2*room/(response+std::sqrt(response*response+2*room/deceleration));
+    if (room<=0 || pose.z<scan.z-1e-6) {
+        detour_previous_ascent_cmd_=0;
+        if (room<=0 && ceiling<detour_cap_-.002) DetourHumanPause("ascent_clearance_boundary_reached");
+        return;
+    }
+    const double target=budget.SpeedForDistance(room,age);
     double dt=last_control_time_.isZero()?0.0:(now-last_control_time_).toSec();
     if (dt<0||dt>kMaxStepDtSeconds) {dt=0;ResetLimiters();}
     last_control_time_=now;
-    const double target=std::min({config_.z_speed_mps,detour_speed_bound_,allowed});
     command->linear.z=std::max(0.,std::min(target,z_limiter_.Update(target,dt)));
+    detour_previous_ascent_cmd_=command->linear.z;
 }
 
 bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* command) {

@@ -29,6 +29,9 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  ros::param::set("/forward_obstacle_pause/risk_speed_bound_mps",0.5);
  ros::param::set("/forward_obstacle_pause/risk_latency_s",0.5);
  ros::param::set("/forward_obstacle_pause/risk_braking_distance_m",0.4);
+ ros::param::set("/forward_detour/risk_speed_bound_mps",0.5);
+ ros::param::set("/forward_detour/risk_latency_s",0.5);
+ ros::param::set("/forward_detour/detour_ascent_braking_distance_m",0.15);
  ros::param::set("/indooruav_waypoint/waypoint_tracker/waypoints_file_path","waypoints/fangz1.yaml");
  indooruav_waypoint::WaypointTracker t;
  t.staged_waypoints_.clear();t.waypoints_.clear();t.staged_waypoints_.resize(6);t.waypoints_.resize(2);
