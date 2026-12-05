@@ -238,6 +238,7 @@ private:
     void AwaitDetourStop(const ros::Time& now);
     void DetourResult(const ros::MessageEvent<indooruav_avoidance::DetourResult const>& event);
     void ApplyDetourResultLocked(const indooruav_avoidance::DetourResult& result, const ros::Time& now);
+    bool AscentClearanceShapeIsValid(const indooruav_avoidance::DetourResult& result) const;
     void DetourHumanPause(const char* reason);
     void PublishDetourStatus(const char* reason);
     bool DetourControl(const ros::Time& now, geometry_msgs::Twist* command);

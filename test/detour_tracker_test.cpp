@@ -587,6 +587,59 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "deferred late ascent permit with continuous odometry commands upward after catch-up");
  std::cout<<"PASS 3 ms simulated clock lead: held zero then cmd_z_mps="<<after_catchup.linear.z<<"\n";
 
+ const auto send_ascent_renewal=[&](std::uint8_t status,double stamped,double source,
+                                    double z,double valid_until){
+   const auto& request=t.detour_request_;
+   auto result=boost::make_shared<Result>();
+   result->task_id=request.task_id;result->run_revision=request.run_revision;
+   result->route_revision=request.route_revision;result->path_version=request.path_version;
+   result->request_id=request.request_id;result->segment_index=request.segment_index;result->stage=request.stage;
+   result->header.stamp=ros::Time(stamped);result->source_stamp=ros::Time(source);
+   result->valid_until=ros::Time(valid_until);result->status=status;
+   result->goals={point(0,0,z),point(0,0,4.30)};
+   result->reason=status==Result::BLOCKED?"ascent_vertical_sweep_not_clear":"ascent_vertical_sweep_verified";
+   auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]="/forward_detour";
+   t.DetourResult(ros::MessageEvent<Result const>(result,headers,ros::Time(clock)));
+ };
+ double renewal_time=stop_before_permit()+.08;
+ ascent_sample(renewal_time,renewal_time,4.02);
+ mavros_odometry(.01);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.003,renewal_time-.060,4.,renewal_time+.18);
+ const auto renewal_deadline=t.deferred_detour_deadline_;
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.006,renewal_time-.020,4.01,renewal_time+.18);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.003,renewal_time-.060,4.,renewal_time+.18);
+ check(t.deferred_detour_deadline_==renewal_deadline&&t.deferred_detour_result_&&
+       t.deferred_detour_result_->source_stamp==ros::Time(renewal_time-.020),
+       "older replay cannot replace the newest ASCEND permit or extend the wait deadline");
+ check(!t.detour_human_&&t.deferred_detour_result_&&!t.detour_have_result_&&zero_xyz(command_at(clock)),
+       "ordered ASCEND renewals wait for the latest certificate without a false conflict");
+ command_at(renewal_time+.008);
+ check(t.detour_have_result_&&!t.detour_human_&&!t.deferred_detour_result_&&
+       t.detour_result_.source_stamp==ros::Time(renewal_time-.020)&&command_at(clock+.035).linear.z>0,
+       "after clock catch-up only the newest qualified ascent certificate grants motion");
+
+ renewal_time=stop_before_permit()+.08;
+ ascent_sample(renewal_time,renewal_time,4.02);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.003,renewal_time-.06,4.,renewal_time+.18);
+ send_ascent_renewal(Result::BLOCKED,renewal_time+.006,renewal_time-.02,4.01,renewal_time+.18);
+ check(t.detour_human_&&!t.deferred_detour_result_&&zero_xyz(command_at(clock)),
+       "a scoped obstacle result stops immediately while a positive permit waits for the clock");
+
+ renewal_time=stop_before_permit()+.08;
+ ascent_sample(renewal_time,renewal_time,4.02);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.003,renewal_time-.06,4.,renewal_time+.18);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.006,renewal_time-.06,4.01,renewal_time+.18);
+ check(t.detour_human_&&zero_xyz(command_at(clock)),
+       "changed geometry at the identical position source time is a real conflict");
+
+ renewal_time=stop_before_permit()+.08;
+ ascent_sample(renewal_time,renewal_time,4.02);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.003,renewal_time-.06,4.,renewal_time+.18);
+ send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.025,renewal_time-.06,4.,renewal_time+.18);
+ check(t.detour_human_&&zero_xyz(command_at(clock)),
+       "newer ASCEND permit cannot bypass the existing 20 ms clock lead bound");
+ std::cout<<"PASS queued ASCEND renewals, original deadline, replay, conflict, and obstacle stop\n";
+
  const double missing_from=stop_before_permit();
  ascent_sample(missing_from+.10,missing_from+.10,4);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);

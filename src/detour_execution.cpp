@@ -328,17 +328,37 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
     if (r.task_id!=q.task_id||r.run_revision!=q.run_revision||r.route_revision!=q.route_revision||
         r.path_version!=q.path_version||r.request_id!=q.request_id||r.segment_index!=q.segment_index||r.stage!=q.stage) return;
     const auto now=ros::Time::now();
-    if (deferred_detour_result_) {
-        if (r==*deferred_detour_result_) return;
-        DetourHumanPause("conflicting_result_while_waiting_for_sim_clock");
-        return;
-    }
     constexpr double kSimClockGapSeconds=.02;
-    if (ros::Time::isSimTime() && !now.isZero() && now>=detour_ros_time_high_ &&
-        r.header.stamp>now && (r.header.stamp-now).toSec()<=kSimClockGapSeconds &&
-        r.source_stamp>q.not_before && r.source_stamp<=r.header.stamp &&
-        r.valid_until>r.header.stamp &&
-        (r.valid_until-r.source_stamp).toSec()<=detour_source_age_+.001) {
+    const bool clock_wait_eligible=ros::Time::isSimTime()&&!now.isZero()&&now>=detour_ros_time_high_&&
+        !r.header.stamp.isZero()&&(r.header.stamp-now).toSec()<=kSimClockGapSeconds&&
+        r.source_stamp>q.not_before&&r.source_stamp<=r.header.stamp&&
+        r.valid_until>r.header.stamp&&r.valid_until>now&&
+        (now-r.source_stamp).toSec()<=detour_source_age_&&
+        (r.valid_until-r.source_stamp).toSec()<=detour_source_age_+.001;
+    if (deferred_detour_result_) {
+        const auto& pending=*deferred_detour_result_;
+        if (r==pending) return;
+        if (q.action==Request::ASCEND&&(r.status==Result::BLOCKED||r.status==Result::INVALID)) {
+            // A negative decision never waits behind a queued positive permit.
+            DetourHumanPause(r.reason.c_str());return;
+        }
+        if (q.action==Request::ASCEND&&pending.status==Result::ASCENT_CLEAR&&r.status==Result::ASCENT_CLEAR&&
+            r.header.frame_id==pending.header.frame_id&&AscentClearanceShapeIsValid(r)) {
+            if (r.header.stamp<=pending.header.stamp&&r.source_stamp<pending.source_stamp) return;
+            if (clock_wait_eligible&&r.source_stamp==pending.source_stamp&&r.goals==pending.goals&&
+                r.reason==pending.reason)
+                return; // Same evidence, no lease renewal.
+            if (clock_wait_eligible&&r.header.stamp>pending.header.stamp&&r.source_stamp>pending.source_stamp) {
+                if (ros::SteadyTime::now()>=deferred_detour_deadline_) {
+                    DetourHumanPause("sim_clock_catchup_timeout");return;
+                }
+                deferred_detour_result_=response;
+                return; // Keep the original catch-up deadline and zero motion.
+            }
+        }
+        DetourHumanPause("conflicting_result_while_waiting_for_sim_clock");return;
+    }
+    if (clock_wait_eligible&&r.header.stamp>now) {
         // ROS time reaches the timestamp before the result can authorize motion.
         deferred_detour_result_=response;
         deferred_detour_deadline_=ros::SteadyTime::now()+ros::WallDuration(config_.odometry_timeout_s);
@@ -349,6 +369,16 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
         return;
     }
     ApplyDetourResultLocked(r,now);
+}
+
+bool WaypointTracker::AscentClearanceShapeIsValid(const Result& r) const {
+    const bool correcting=detour_ascent_xy_correction_enabled_&&r.goals.size()==3;
+    return (r.goals.size()==2||correcting)&&FinitePoint(r.goals.front())&&FinitePoint(r.goals.back())&&
+        r.goals.front().x==r.goals.back().x&&r.goals.front().y==r.goals.back().y&&
+        r.goals.back().z>=r.goals.front().z&&r.goals.back().z<=detour_cap_+1e-6&&
+        (!correcting||(FinitePoint(r.goals[1])&&
+            std::hypot(r.goals[1].x-detour_entry_.x,r.goals[1].y-detour_entry_.y)<=1e-6&&
+            std::abs(r.goals[1].z-r.goals.front().z)<=1e-6));
 }
 
 void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& now) {
@@ -373,14 +403,7 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
     if (q.action==Request::ASCEND) {
         if (detour_have_result_&&r.source_stamp<=detour_result_.source_stamp) return;
         if (r.status==Result::ASCENT_CLEAR) {
-            const bool correcting=detour_ascent_xy_correction_enabled_&&r.goals.size()==3;
-            if ((r.goals.size()!=2&&!correcting) || !FinitePoint(r.goals.front()) ||
-                !FinitePoint(r.goals.back()) || r.goals.front().x!=r.goals.back().x ||
-                r.goals.front().y!=r.goals.back().y || r.goals.back().z<r.goals.front().z ||
-                r.goals.back().z>detour_cap_+1e-6 ||
-                (correcting&&(!FinitePoint(r.goals[1])||
-                   std::hypot(r.goals[1].x-detour_entry_.x,r.goals[1].y-detour_entry_.y)>1e-6||
-                   std::abs(r.goals[1].z-r.goals.front().z)>1e-6))) {
+            if (!AscentClearanceShapeIsValid(r)) {
                 DetourHumanPause("invalid_vertical_clearance");return;
             }
             detour_request_.handoff=false;
