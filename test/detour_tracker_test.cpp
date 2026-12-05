@@ -617,9 +617,9 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(stream.linear.z>0&&stream.linear.z<.08,"vertical speed tapers before the start ceiling");
  mavros_odometry(.30);
  tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
- check(t.detour_human_&&!t.detour_have_result_&&stream.linear.z==0&&
+ check(!t.detour_human_&&t.detour_have_result_&&stream.linear.z>0&&stream.linear.z<.08&&
        t.latest_odometry_.pose.pose.position.z<5,
-       "measured ascent whose stopping distance exceeds headroom stops below the ceiling");
+       "predicted stopping distance alone should taper ascent without human pause");
 
  begin_continuous(4);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
@@ -831,11 +831,54 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "the queued speed takes effect after clock catch-up and over-speed still stops");
  std::cout<<"PASS body-to-ENU projection and simulation clock catch-up\n";
 
- begin_continuous(4.95);
- deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.95),point(0,0,5)});
- mavros_odometry(0);
+ // Reproduce the reported first interruption with a nearly settled Z
+ // command limiter at 0.30 m/s and the same age/room/speed conditions.
+ begin_continuous(4.6);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.6),point(0,0,5)});
+ tick(.10);
+ const double room=.3636;
+ const double pose_age=.063;
+ const double measured_upward=.3015;
+ t.latest_odometry_.header.stamp=ros::Time(clock-pose_age);
+ t.latest_odometry_.pose.pose.position.z=5-.001-room;
+ mavros_odometry(measured_upward,0,0,-.0141);
  t.detour_previous_ascent_cmd_=.30;
- check(zero_xyz(command_at(clock))&&t.detour_human_,"previous command still reserves stopping distance");
+ for (int i=0;i<60;++i) t.z_limiter_.Update(.30,.025);
+ t.last_control_time_=ros::Time(clock-.030);
+ const auto& budget=t.detour_ascent_stop_;
+ const double predicted=budget.Distance(measured_upward,pose_age);
+ ck(predicted>room,"fixture must reproduce the old stopping-space branch");
+ const auto tapered=command_at(clock);
+ const auto target=budget.SpeedForDistance(room,pose_age);
+ check(!t.detour_human_&&t.detour_have_result_&&tapered.linear.x==0&&tapered.linear.y==0&&
+       tapered.linear.z>0&&tapered.linear.z<.30&&std::abs(tapered.linear.z-target)<1e-6,
+       "recorded distance shortfall follows the existing taper instead of pausing");
+ std::cout<<"PASS reported shortfall: required_m="<<predicted<<" room_m="<<room
+          <<" tapered_z_mps="<<tapered.linear.z<<"\n";
+
+ // Use a permit below the start cap so the permit-edge paths remain distinct.
+ begin_continuous(4.7);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.7),point(0,0,4.8)});
+ mavros_odometry(.10);
+ tick(.035);t.latest_odometry_.pose.pose.position.z=4.7995;
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "the zero-room boundary below start still stops and requests pause");
+ begin_continuous(4.7);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.7),point(0,0,4.8)});
+ mavros_odometry(.10);
+ tick(.035);t.latest_odometry_.pose.pose.position.z=4.802;
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "actual height above the permit still stops below the independent start cap");
+ begin_continuous(4.7);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.7),point(0,0,5)});
+ mavros_odometry(.10);
+ tick(.035);t.latest_odometry_.pose.pose.position.z=4.9995;
+ check(zero_xyz(command_at(clock))&&!t.detour_human_&&t.detour_have_result_,
+       "zero room at start holds zero for the existing handoff behavior");
+ tick(.035);t.latest_odometry_.pose.pose.position.z=5.002;
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "actual height above start still stops and requests pause");
+ std::cout<<"PASS zero room, permit overshoot and hard start cap\n";
 
  begin_continuous(4);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});

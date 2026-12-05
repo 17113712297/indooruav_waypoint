@@ -603,7 +603,7 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
     const double ceiling=std::min(detour_cap_,detour_result_.goals.back().z);
     const double room=ceiling-pose.z-1e-3;
     const double age=std::max((now-stamp).toSec(),velocity_age);
-    if (room < -1e-3 || budget.Distance(speed,age)>std::max(room,0.)+1e-6) {
+    if (room < -1e-3) {
         DetourHumanPause("ascent_vertical_stopping_space_lost");return;
     }
     if (room<=0 || pose.z<scan.z-1e-6) {
