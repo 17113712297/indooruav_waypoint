@@ -342,6 +342,16 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
             // A negative decision never waits behind a queued positive permit.
             DetourHumanPause(r.reason.c_str());return;
         }
+        const bool positive=r.status==Result::CLEAR||r.status==Result::ASCENT_CLEAR||r.status==Result::PLAN_READY;
+        if (positive&&clock_wait_eligible&&r.valid_until>pending.valid_until&&
+            r.status==pending.status&&r.header==pending.header&&r.source_stamp==pending.source_stamp&&
+            r.rejoin_offset==pending.rejoin_offset&&r.reason==pending.reason&&r.goals==pending.goals) {
+            if (ros::SteadyTime::now()>=deferred_detour_deadline_) {
+                DetourHumanPause("sim_clock_catchup_timeout");return;
+            }
+            deferred_detour_result_=response;
+            return; // Replace only the expiry, keeping the original catch-up deadline.
+        }
         if (q.action==Request::ASCEND&&pending.status==Result::ASCENT_CLEAR&&r.status==Result::ASCENT_CLEAR&&
             r.header.frame_id==pending.header.frame_id&&AscentClearanceShapeIsValid(r)) {
             if (r.header.stamp<=pending.header.stamp&&r.source_stamp<pending.source_stamp) return;

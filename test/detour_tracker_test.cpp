@@ -88,13 +88,14 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  };
  const auto point=[](double x,double y,double z){geometry_msgs::Point p;p.x=x;p.y=y;p.z=z;return p;};
  const auto send_clock_result=[&](double stamp,double source,double valid_until,
-                                   const std::string& task,const std::string& sender,std::uint8_t status){
+                                   const std::string& task,const std::string& sender,std::uint8_t status,
+                                   const std::string& frame="",std::uint32_t rejoin_offset=0){
    const auto q=t.detour_request_;
    auto r=boost::make_shared<Result>();
    r->task_id=task;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
    r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
-   r->header.stamp=ros::Time(stamp);r->source_stamp=ros::Time(source);
-   r->valid_until=ros::Time(valid_until);r->status=status;
+   r->header.stamp=ros::Time(stamp);r->header.frame_id=frame;r->source_stamp=ros::Time(source);
+   r->valid_until=ros::Time(valid_until);r->status=status;r->rejoin_offset=rejoin_offset;
    auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]=sender;
    t.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
  };
@@ -111,6 +112,44 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  setup();tick(.02);clock_reply(.003,.006);tick(.008);
  check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_human_&&!t.detour_have_result_,
        "result expired while waiting must never authorize motion");
+ std::cout<<"PASS expired permit while waiting never authorizes motion\n";
+ setup();tick(.02);clock_reply(.003,.006);
+ const auto lease_deadline=t.deferred_detour_deadline_;
+ const auto refreshed_expiry=ros::Time(clock+.12);
+ clock_reply(.003,.12);
+ check(t.deferred_detour_result_&&t.deferred_detour_result_->valid_until==refreshed_expiry&&
+       t.deferred_detour_deadline_==lease_deadline&&!t.detour_human_&&!t.detour_have_result_&&
+       t.DetourControl(ros::Time(clock),&clock_cmd)&&clock_cmd.linear.x==0,
+       "lease-only TRACK refresh must preserve the original wait and hold before catch-up");
+ tick(.008);
+ check(!t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_have_result_&&!t.detour_human_&&
+       t.detour_result_.valid_until==refreshed_expiry,
+       "TRACK catch-up must apply the refreshed expiry after the original expiry passed");
+
+ setup();tick(.02);clock_reply(.003,.006);clock_reply(.003,t.detour_source_age_+.05);
+ check(t.detour_human_&&!t.deferred_detour_result_&&!t.detour_have_result_,
+       "lease-only refresh beyond the source age budget must be rejected");
+ setup();tick(.02);clock_reply(.003,.006);t.deferred_detour_deadline_=ros::SteadyTime::now();
+ clock_reply(.003,.12);
+ check(t.detour_human_&&!t.deferred_detour_result_&&!t.detour_have_result_,
+       "lease-only refresh must not survive the original steady wait deadline");
+
+ setup();tick(.02);clock_reply(.003,.006);clock_reply(.004,.12);
+ check(t.detour_human_&&!t.deferred_detour_result_,
+       "changed publication stamp is not a lease-only refresh");
+ setup();tick(.02);clock_reply(.003,.006);
+ send_clock_result(clock+.003,clock-.010,clock+.12,t.task_id_,"/forward_detour",Result::CLEAR);
+ check(t.detour_human_&&!t.deferred_detour_result_,
+       "regressed source stamp is not a lease-only refresh");
+ setup();tick(.02);clock_reply(.003,.006);
+ send_clock_result(clock+.003,clock-.005,clock+.12,t.task_id_,"/forward_detour",Result::CLEAR,"other");
+ check(t.detour_human_&&!t.deferred_detour_result_,
+       "changed frame is not a lease-only refresh");
+ setup();tick(.02);clock_reply(.003,.006);
+ send_clock_result(clock+.003,clock-.005,clock+.12,t.task_id_,"/forward_detour",Result::CLEAR,"",1);
+ check(t.detour_human_&&!t.deferred_detour_result_,
+       "changed rejoin offset is not a lease-only refresh");
+
  setup();tick(.02);
  send_clock_result(clock+.003,clock-.005,clock+.20,"different-task","/forward_detour",Result::CLEAR);
  send_clock_result(clock+.003,clock-.005,clock+.20,t.task_id_,"/wrong_detector",Result::CLEAR);
@@ -609,14 +648,25 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.006,renewal_time-.020,4.01,renewal_time+.18);
  send_ascent_renewal(Result::ASCENT_CLEAR,renewal_time+.003,renewal_time-.060,4.,renewal_time+.18);
  check(t.deferred_detour_deadline_==renewal_deadline&&t.deferred_detour_result_&&
-       t.deferred_detour_result_->source_stamp==ros::Time(renewal_time-.020),
+       t.deferred_detour_result_->source_stamp==ros::Time(renewal_time-.020)&&
+       std::abs(t.deferred_detour_result_->goals.front().z-4.01)<1e-9,
        "older replay cannot replace the newest ASCEND permit or extend the wait deadline");
  check(!t.detour_human_&&t.deferred_detour_result_&&!t.detour_have_result_&&zero_xyz(command_at(clock)),
        "ordered ASCEND renewals wait for the latest certificate without a false conflict");
+ std::cout<<"ASCENT_RENEWAL deferred_src="<<t.deferred_detour_result_->source_stamp
+          <<" deferred_stamp="<<t.deferred_detour_result_->header.stamp
+          <<" deferred_goal_z="<<t.deferred_detour_result_->goals.front().z
+          <<" deferred_ceiling_z="<<t.deferred_detour_result_->goals.back().z
+          <<" wait_left_s="<<(t.deferred_detour_deadline_-ros::SteadyTime::now()).toSec()<<"\n";
  command_at(renewal_time+.008);
  check(t.detour_have_result_&&!t.detour_human_&&!t.deferred_detour_result_&&
-       t.detour_result_.source_stamp==ros::Time(renewal_time-.020)&&command_at(clock+.035).linear.z>0,
+       t.detour_result_.source_stamp==ros::Time(renewal_time-.020)&&
+       std::abs(t.detour_result_.goals.front().z-4.01)<1e-9&&
+       std::abs(t.detour_result_.goals.back().z-4.30)<1e-9&&command_at(clock+.035).linear.z>0,
        "after clock catch-up only the newest qualified ascent certificate grants motion");
+ std::cout<<"ASCENT_RENEWAL applied_src="<<t.detour_result_.source_stamp
+          <<" applied_goal_z="<<t.detour_result_.goals.front().z
+          <<" applied_ceiling_z="<<t.detour_result_.goals.back().z<<"\n";
 
  renewal_time=stop_before_permit()+.08;
  ascent_sample(renewal_time,renewal_time,4.02);
@@ -624,6 +674,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  send_ascent_renewal(Result::BLOCKED,renewal_time+.006,renewal_time-.02,4.01,renewal_time+.18);
  check(t.detour_human_&&!t.deferred_detour_result_&&zero_xyz(command_at(clock)),
        "a scoped obstacle result stops immediately while a positive permit waits for the clock");
+ std::cout<<"PASS scoped obstacle result stops immediately while a permit waits\n";
 
  renewal_time=stop_before_permit()+.08;
  ascent_sample(renewal_time,renewal_time,4.02);
