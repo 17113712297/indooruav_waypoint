@@ -67,7 +67,8 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    t.RequestDetour(Request::TRACK);
  };
  const auto deliver=[&](std::uint8_t status,unsigned offset=0,
-                        std::vector<geometry_msgs::Point> goals={},const std::string& sender="/forward_detour",bool settle=true,bool advance_sample=true){
+                        std::vector<geometry_msgs::Point> goals={},const std::string& sender="/forward_detour",bool settle=true,bool advance_sample=true,
+                        const std::string& reason={}){
    if (settle && t.detour_stopping_) {
      geometry_msgs::Twist stop;
      for (int sample=0;sample<3;++sample) {
@@ -81,7 +82,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    r->task_id=q.task_id;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
    r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
    r->header.stamp=ros::Time(clock);r->source_stamp=ros::Time(clock-.005);
-   r->valid_until=ros::Time(clock+.2);r->status=status;r->rejoin_offset=offset;r->goals=goals;
+   r->valid_until=ros::Time(clock+.2);r->status=status;r->rejoin_offset=offset;r->goals=goals;r->reason=reason;
    auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]=sender;
    t.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
  };
@@ -463,6 +464,19 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    t.latest_odometry_.pose.pose.position=point(0,0,z);t.RequestDetour(Request::TRACK);
    deliver(Result::BLOCKED);
  };
+ setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+ t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
+ const auto no_site_id=t.detour_request_.request_id;
+ deliver(Result::BLOCKED,0,{},"/forward_detour",true,true,"ascent_departure_unavailable");
+ check(t.detour_human_&&!t.detour_have_result_&&t.detour_request_.request_id==no_site_id&&
+       !t.detour_stopping_&&t.detour_request_.action==Request::TRACK,
+       "no certified departure zone requests human pause without issuing ASCEND");
+ setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+ t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
+ deliver(Result::BLOCKED,0,{},"/forward_detour",true,true,"ascent_departure_selected");
+ check(!t.detour_human_&&!t.detour_have_result_&&t.detour_stopping_&&
+       t.detour_request_.action==Request::ASCEND&&t.detour_request_.header.stamp.isZero(),
+       "selected departure uses the existing measured-stop barrier");
  begin_continuous(4);
  check(t.detour_request_.action==Request::ASCEND&&t.detour_stopping_,
        "ascent obstruction starts a stopped request for vertical clearance");

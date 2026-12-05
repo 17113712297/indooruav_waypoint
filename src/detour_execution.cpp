@@ -332,6 +332,9 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
         DetourHumanPause(r.reason.c_str());return;
     }
     if (q.action==Request::TRACK && r.status==Result::BLOCKED) {
+        if (r.reason=="ascent_departure_unavailable") {
+            DetourHumanPause(r.reason.c_str());return;
+        }
         const bool continuous=detour_scan_ascent_enabled_&&q.stage==1;
         RequestDetour(continuous ? Request::ASCEND : Request::PLAN);return;
     }
