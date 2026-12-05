@@ -756,13 +756,16 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  t.ResetDetour();t.detour_stages_[1]=false;t.SetTaskRouteLocked({});
  check(t.ActiveRoute().size()==4&&t.ActiveRoute().back().source_index==5,
        "off/hover stages retain their pre-existing filtered original route");
- // A lower ascent command target must leave the original stopping bound intact.
+ // The detour vertical braking bound is a dedicated 0.40 m/s wiring; the normal
+ // route climb speed and the 0.30 m/s command cap must not follow it.
  ros::param::set("/indooruav_waypoint/waypoint_tracker/detour_scan_ascent", true);
+ ros::param::set("/forward_detour/ascent_braking_speed_bound_mps",0.40);
  t.config_.z_speed_mps=.35;
  t.config_.z_limits.v_max=.35;
  t.z_limiter_.SetLimits(t.config_.z_limits);
  t.SetupDetour();
- check(std::abs(t.detour_ascent_stop_.speed-.35)<1e-9,"stopping speed bound must remain 0.35 m/s");
+ check(std::abs(t.detour_ascent_stop_.speed-.40)<1e-9,"detour vertical braking bound must be 0.40 m/s");
+ check(std::abs(t.config_.z_speed_mps-.35)<1e-9,"normal route climb speed must stay unchanged at 0.35 m/s");
  begin_continuous(4.0);
  double peak_cmd=0;
  for (int i=0;i<55;++i) {
@@ -773,10 +776,13 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(peak_cmd<=.300001&&peak_cmd>=.299,"continuous ascent command must reach and stay within 0.30 m/s");
  t.latest_odometry_.twist.twist.linear.z=.32;
  check(command_at(clock+.01).linear.z>0&&!t.detour_human_,
-       "measured 0.32 m/s may continue within the 0.35 m/s stop bound");
- t.latest_odometry_.twist.twist.linear.z=.353;
+       "measured 0.32 m/s may continue within the 0.40 m/s stop bound");
+ t.latest_odometry_.twist.twist.linear.z=.359;
+ check(command_at(clock+.01).linear.z>0&&!t.detour_human_,
+       "measured 0.359 m/s must no longer trip the ascent stop bound at 0.40 m/s");
+ t.latest_odometry_.twist.twist.linear.z=.401;
  check(zero_xyz(command_at(clock+.01))&&t.detour_human_,
-       "measured 0.353 m/s must still trigger the original 0.35 m/s stop bound");
+       "measured 0.401 m/s must still zero output and pause above the 0.40 m/s bound");
  std::cout<<"PASS measured overspeed stops even with reduced command limit\n";
  std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
  return 0;

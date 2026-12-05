@@ -72,7 +72,13 @@ void WaypointTracker::SetupDetour() {
     nh_.param("/forward_detour/risk_latency_s",detour_ascent_stop_.response,-1.);
     double detector_speed=0;
     nh_.param("/forward_detour/risk_speed_bound_mps",detector_speed,-1.);
-    detour_ascent_stop_.speed=std::min(config_.z_speed_mps,detector_speed);
+    // Isolated detour vertical braking bound. It is deliberately independent of
+    // the normal climb speed so the ascent stop budget can be raised without
+    // changing route climbing speed; the command cap below stays at 0.30 m/s.
+    double ascent_braking_speed=0;
+    nh_.param("/forward_detour/ascent_braking_speed_bound_mps",ascent_braking_speed,0.);
+    const double braking_base=ascent_braking_speed>0?ascent_braking_speed:config_.z_speed_mps;
+    detour_ascent_stop_.speed=detector_speed>0?std::min(braking_base,detector_speed):braking_base;
     detour_ascent_stop_.control_period=1/config_.control_rate_hz;
     detour_ascent_stop_.acceleration=config_.z_limits.a_max;
     if (detour_scan_ascent_enabled_)
