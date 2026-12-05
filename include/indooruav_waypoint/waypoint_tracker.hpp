@@ -249,11 +249,17 @@ private:
     bool AscentRejoinHeightAllowed(double height) const;
     void ClampProductionAscent(geometry_msgs::Twist* command);
     void LimitDetourVelocity(geometry_msgs::Twist* command);
-    void UpdateAscentSpeedSample();
+    void OnAscentMavrosOdometry(const nav_msgs::Odometry::ConstPtr& message);
+    void AcceptReadyAscentVelocity(const ros::Time& now);
     void ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command);
     bool detour_scan_ascent_enabled_=false, detour_level_ascent_=false;
-    ros::Time detour_ascent_pose_stamp_;
-    double detour_ascent_pose_z_=0, detour_ascent_speed_=0, detour_previous_ascent_cmd_=0;
+    struct AscentVelocity {
+        ros::Time stamp;
+        double upward=0;
+    };
+    ros::Subscriber detour_ascent_mavros_subscriber_;
+    AscentVelocity detour_ascent_velocity_, detour_ascent_future_velocity_;
+    double detour_previous_ascent_cmd_=0;
     indooruav_avoidance::spatial::AscentStopBudget detour_ascent_stop_;
     bool detour_enabled_ = false;
     std::array<bool, 2> detour_stages_{{false,false}};

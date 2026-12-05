@@ -459,6 +459,16 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  t.EnterPausedLocked();check(!t.detour_human_,"Core Pause acknowledges human-pause diagnostic latch");
  // Continuous ascent begins after a measured stop without a top proof.
  t.detour_scan_ascent_enabled_=true;
+ const auto mavros_odometry=[&](double vz,double vx=0.,double pitch=0.,double source_offset=0.,
+                                const std::string& parent="world",const std::string& child="base_link"){
+   auto message=boost::make_shared<nav_msgs::Odometry>();
+   message->header.stamp=ros::Time(clock+source_offset);
+   message->header.frame_id=parent;message->child_frame_id=child;
+   message->pose.pose.orientation.w=std::cos(pitch*.5);
+   message->pose.pose.orientation.y=std::sin(pitch*.5);
+   message->twist.twist.linear.x=vx;message->twist.twist.linear.z=vz;
+   t.OnAscentMavrosOdometry(message);
+ };
  const auto begin_continuous=[&](double z) {
    setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
    t.latest_odometry_.pose.pose.position=point(0,0,z);t.RequestDetour(Request::TRACK);
@@ -482,6 +492,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "ascent obstruction starts a stopped request for vertical clearance");
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
  geometry_msgs::Twist stream;
+ mavros_odometry(0);
  tick(.035);t.DetourControl(ros::Time(clock),&stream);
  tick(.035);t.DetourControl(ros::Time(clock),&stream);
  check(stream.linear.z>0&&stream.linear.x==0&&stream.linear.y==0,
@@ -535,6 +546,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(zero_xyz(command_at(waited_from+.11))&&!t.detour_human_,"first waiting frame holds zero");
  ascent_sample(waited_from+.205,waited_from+.20,4);
  ascent_sample(waited_from+.305,waited_from+.30,4.001);
+ mavros_odometry(.01);
  check(zero_xyz(command_at(waited_from+.31))&&!t.detour_human_,"late permit wait holds zero with new frames");
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);
  command_at(clock);
@@ -544,16 +556,16 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        after_permit.linear.z<=t.detour_ascent_stop_.SpeedForDistance(.198,sample_age)+1e-6&&
        after_permit.linear.x==0&&after_permit.linear.y==0,
        "delayed permit with continuous odometry emits bounded positive Z");
- check(t.detour_ascent_speed_>.009&&t.detour_ascent_speed_<.011,
-       "speed sample comes from the last adjacent callback pair, not the stopped baseline");
- std::cout<<"PASS delayed ascent permit: waited_s=.33 cmd_z_mps="<<after_permit.linear.z
-          <<" xy=0 sampled_z_speed_mps="<<t.detour_ascent_speed_<<"\n";
+ check(std::abs(t.detour_ascent_velocity_.upward-.01)<1e-9,
+       "ascent uses the independent MAVROS sample after a delayed permit");
+ std::cout<<"PASS delayed ascent permit with fresh MAVROS speed: cmd_z_mps="<<after_permit.linear.z<<"\n";
 
  const double deferred_from=stop_before_permit();
  ascent_sample(deferred_from+.10,deferred_from+.10,4);
  ascent_sample(deferred_from+.20,deferred_from+.20,4);
  ascent_sample(deferred_from+.30,deferred_from+.30,4.001);
  clock=deferred_from+.31;ros::Time::setNow(ros::Time(clock));
+ mavros_odometry(.01);
  {
    const auto& request=t.detour_request_;
    auto result=boost::make_shared<Result>();
@@ -575,33 +587,35 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "deferred late ascent permit with continuous odometry commands upward after catch-up");
  std::cout<<"PASS 3 ms simulated clock lead: held zero then cmd_z_mps="<<after_catchup.linear.z<<"\n";
 
- const double gap_from=stop_before_permit();
- ascent_sample(gap_from+.21,gap_from+.21,4);
+ const double missing_from=stop_before_permit();
+ ascent_sample(missing_from+.10,missing_from+.10,4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);
  check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
-       "a true adjacent source gap pauses even while waiting for a permit");
- deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)});
- check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
-       "a later permit cannot release an actual sampling fault");
+       "clearance and fresh localization are insufficient when MAVROS speed is missing");
  const double stale_from=stop_before_permit();
  check(zero_xyz(command_at(stale_from+.21))&&t.detour_human_&&!t.detour_have_result_,
-       "expired latest source and receipt still pause without a permit");
- const double moving_gap_from=stop_before_permit();
- ascent_sample(moving_gap_from+.10,moving_gap_from+.10,4);
+       "expired position data still pauses even without a terrain permit");
+
+ const double speed_stale_from=stop_before_permit();
+ ascent_sample(speed_stale_from+.06,speed_stale_from+.06,4);
+ mavros_odometry(0);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);
  command_at(clock);
- ck(command_at(clock+.035).linear.z>0,"upward control starts before source interruption");
- ascent_sample(moving_gap_from+.31,moving_gap_from+.31,4.001);
+ ck(command_at(clock+.035).linear.z>0,"upward control starts before MAVROS interruption");
+ ascent_sample(speed_stale_from+.271,speed_stale_from+.271,4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);
  check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
-       "a true adjacent source gap revokes already active ascent clearance");
- std::cout<<"PASS genuine adjacent gap and stale-source controls hold zero and pause\n";
+       "fresh odometry and current clearance cannot use an expired MAVROS velocity");
+ std::cout<<"PASS missing or stale MAVROS velocity and stale position stop ascent\n";
  t.config_.odometry_timeout_s=old_timeout;
 
  begin_continuous(4.95);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.95),point(0,0,5)});
+ mavros_odometry(0);
  tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
  tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
  check(stream.linear.z>0&&stream.linear.z<.08,"vertical speed tapers before the start ceiling");
- t.latest_odometry_.twist.twist.linear.z=.3;
+ mavros_odometry(.30);
  tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
  check(t.detour_human_&&!t.detour_have_result_&&stream.linear.z==0&&
        t.latest_odometry_.pose.pose.position.z<5,
@@ -766,24 +780,76 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  t.SetupDetour();
  check(std::abs(t.detour_ascent_stop_.speed-.40)<1e-9,"detour vertical braking bound must be 0.40 m/s");
  check(std::abs(t.config_.z_speed_mps-.35)<1e-9,"normal route climb speed must stay unchanged at 0.35 m/s");
+ // Model the reported fault: the pose source jumps as the isolated
+ // MAVROS feed reports an ascent inside the remaining stopping room.
+ begin_continuous(4.53);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.53),point(0,0,5)});
+ const double start_probe=clock;
+ ascent_sample(start_probe+.02,start_probe+.02,4.53);
+ ascent_sample(start_probe+.12,start_probe+.12,4.5698);
+ mavros_odometry(.297);
+ command_at(clock);
+ check(command_at(clock+.03).linear.z>0&&!t.detour_human_,
+       "MAVROS agrees with sufficient room despite noisy global height samples");
+ std::cout<<"PASS global height jump does not override MAVROS ascent speed\n";
+
  begin_continuous(4.0);
  double peak_cmd=0;
  for (int i=0;i<55;++i) {
    deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+   mavros_odometry(0);
    peak_cmd=std::max(peak_cmd,command_at(clock).linear.z);
  }
  std::cout<<"ASCENT_LIMIT peak_cmd_mps="<<peak_cmd<<" stop_bound_mps="<<t.detour_ascent_stop_.speed<<"\n";
  check(peak_cmd<=.300001&&peak_cmd>=.299,"continuous ascent command must reach and stay within 0.30 m/s");
- t.latest_odometry_.twist.twist.linear.z=.32;
+ tick(.01);mavros_odometry(.32);
  check(command_at(clock+.01).linear.z>0&&!t.detour_human_,
        "measured 0.32 m/s may continue within the 0.40 m/s stop bound");
- t.latest_odometry_.twist.twist.linear.z=.359;
+ tick(.01);mavros_odometry(.359);
  check(command_at(clock+.01).linear.z>0&&!t.detour_human_,
        "measured 0.359 m/s must no longer trip the ascent stop bound at 0.40 m/s");
- t.latest_odometry_.twist.twist.linear.z=.401;
+ tick(.01);mavros_odometry(.401);
  check(zero_xyz(command_at(clock+.01))&&t.detour_human_,
        "measured 0.401 m/s must still zero output and pause above the 0.40 m/s bound");
  std::cout<<"PASS measured overspeed stops even with reduced command limit\n";
+ // At 30 degrees of pitch body X contributes to ENU Z and body
+ // speed magnitude is irrelevant to the upward stopping envelope.
+ begin_continuous(4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ mavros_odometry(0,-.60,3.141592653589793/6.);
+ check(std::abs(t.detour_ascent_velocity_.upward-.30)<1e-9,"rotate body velocity into local ENU");
+ command_at(clock);
+ check(command_at(clock+.035).linear.z>0&&!t.detour_human_,
+       "body horizontal speed magnitude cannot impersonate upward speed");
+ const auto accepted_speed_stamp=t.detour_ascent_velocity_.stamp;
+ mavros_odometry(.401,0,0,.016);
+ check(!t.detour_ascent_future_velocity_.stamp.isZero()&&
+       t.detour_ascent_velocity_.stamp==accepted_speed_stamp&&
+       command_at(clock+.005).linear.z>0&&!t.detour_human_,
+       "small simulated clock lead cannot use future MAVROS speed");
+ check(zero_xyz(command_at(clock+.012))&&t.detour_human_,
+       "the queued speed takes effect after clock catch-up and over-speed still stops");
+ std::cout<<"PASS body-to-ENU projection and simulation clock catch-up\n";
+
+ begin_continuous(4.95);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.95),point(0,0,5)});
+ mavros_odometry(0);
+ t.detour_previous_ascent_cmd_=.30;
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"previous command still reserves stopping distance");
+
+ begin_continuous(4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ mavros_odometry(0,0,0,0,"world","unexpected_child");
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"unexpected MAVROS coordinate frame stops ascent");
+ begin_continuous(4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ mavros_odometry(std::numeric_limits<double>::quiet_NaN());
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"nonfinite MAVROS velocity stops ascent");
+ begin_continuous(4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ mavros_odometry(0,0,0,.05);
+ check(zero_xyz(command_at(clock))&&t.detour_human_,"large future velocity stamp stops ascent");
+
  std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

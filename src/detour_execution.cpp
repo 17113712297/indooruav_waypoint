@@ -81,6 +81,16 @@ void WaypointTracker::SetupDetour() {
     detour_ascent_stop_.speed=detector_speed>0?std::min(braking_base,detector_speed):braking_base;
     detour_ascent_stop_.control_period=1/config_.control_rate_hz;
     detour_ascent_stop_.acceleration=config_.z_limits.a_max;
+    if (detour_scan_ascent_enabled_&&detour_stages_[0]) {
+        const auto topic=nh_.param<std::string>(
+            "/indooruav_waypoint/waypoint_tracker/ascend_mavros_odometry_topic",
+            "/mavros/local_position/odom");
+        detour_ascent_mavros_subscriber_=nh_.subscribe(topic,1,&WaypointTracker::OnAscentMavrosOdometry,this,
+            ros::TransportHints().tcpNoDelay());
+        ROS_INFO_STREAM("ASCENT_SPEED mavros_odometry_topic="<<detour_ascent_mavros_subscriber_.getTopic()
+            <<" local_frame="<<detour_map_frame_<<" child_frame=base_link"
+            <<" maximum_age_s="<<config_.odometry_timeout_s);
+    }
     if (detour_scan_ascent_enabled_)
         ROS_INFO_STREAM("ASCENT_STOP tracker configured="<<detour_ascent_stop_.Valid()
             <<" speed_mps="<<detour_ascent_stop_.speed<<" command_cap_mps="<<kAscentCommandLimitMps<<" distance_m="<<detour_ascent_stop_.braking_distance
@@ -107,7 +117,8 @@ void WaypointTracker::ResetDetour() {
     detour_request_={};detour_result_={};detour_lift_complete_=false;
     deferred_detour_result_.reset();
     detour_goals_.clear();detour_trace_.clear();detour_goal_=0;
-    detour_level_ascent_=false;detour_ascent_pose_stamp_=ros::Time();detour_ascent_speed_=0;
+    detour_level_ascent_=false;
+    detour_ascent_velocity_={};detour_ascent_future_velocity_={};
     detour_previous_ascent_cmd_=0;
 }
 void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
@@ -235,9 +246,6 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
             detour_request_.goals={detour_entry_};
             detour_branch_=true;
         }
-        detour_ascent_pose_stamp_=stamp;
-        detour_ascent_pose_z_=pose.position.z;
-        detour_ascent_speed_=speed;
         detour_previous_ascent_cmd_=0;
     }
     if (detour_request_.action == Request::VERIFY && !detour_return_ && detour_lift_complete_) {
@@ -522,44 +530,79 @@ bool WaypointTracker::ValidateDetourOdometry(const ros::Time& now) {
     detour_source_high_=latest_odometry_.header.stamp;
     return true;
 }
-void WaypointTracker::UpdateAscentSpeedSample() {
-    if (state_!=State::RUNNING || !detour_pending_ || detour_human_ || detour_stopping_ ||
-        detour_request_.action!=Request::ASCEND) return;
-
-    // Seeded at physical stop. Follow each qualified odometry sample even
-    // while motion is held waiting for the first (or deferred) clearance.
-    const auto stamp=latest_odometry_.header.stamp;
-    if (stamp<=detour_ascent_pose_stamp_) return;
-    const double elapsed=(stamp-detour_ascent_pose_stamp_).toSec();
-    if (elapsed>config_.odometry_timeout_s) {
-        DetourHumanPause("ascent_speed_sample_gap");return;
+void WaypointTracker::AcceptReadyAscentVelocity(const ros::Time& now) {
+    if (!detour_ascent_future_velocity_.stamp.isZero()&&detour_ascent_future_velocity_.stamp<=now) {
+        detour_ascent_velocity_=detour_ascent_future_velocity_;
+        detour_ascent_future_velocity_={};
     }
-    const double z=latest_odometry_.pose.pose.position.z;
-    detour_ascent_speed_=std::max(0.,(z-detour_ascent_pose_z_)/elapsed);
-    detour_ascent_pose_z_=z;
-    detour_ascent_pose_stamp_=stamp;
+}
+
+void WaypointTracker::OnAscentMavrosOdometry(const nav_msgs::Odometry::ConstPtr& message) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now=ros::Time::now();
+    AcceptReadyAscentVelocity(now);
+    const auto stamp=message->header.stamp;
+    const auto& linear=message->twist.twist.linear;
+    const auto& q=message->pose.pose.orientation;
+    const double norm=std::hypot(std::hypot(q.x,q.y),std::hypot(q.z,q.w));
+    const auto latest=std::max(detour_ascent_velocity_.stamp,detour_ascent_future_velocity_.stamp);
+    const bool future=stamp>now;
+    const auto invalidate=[&]() {
+        detour_ascent_velocity_={};detour_ascent_future_velocity_={};
+        if (ProductionStage()&&state_==State::RUNNING&&detour_pending_&&!detour_stopping_&&
+            detour_have_result_&&!detour_human_&&detour_request_.action==Request::ASCEND)
+            DetourHumanPause("ascent_mavros_velocity_invalid");
+    };
+    // SITL can deliver an FCU timestamp up to one /clock step early.
+    // Keep the last qualified speed until the pending sample is current.
+    constexpr double kSimClockLeadSeconds=.02;
+    if (now.isZero()||stamp.isZero()||stamp<latest||
+        message->header.frame_id!=detour_map_frame_||message->child_frame_id!="base_link"||
+        !FinitePoint(linear)||!std::isfinite(norm)||std::abs(norm-1.)>.01||
+        (future ? !ros::Time::isSimTime()||(stamp-now).toSec()>kSimClockLeadSeconds
+                : (now-stamp).toSec()>config_.odometry_timeout_s)) {
+        invalidate();return;
+    }
+    // MAVROS Odometry reports body FLU velocity. Its pose quaternion
+    // maps body FLU into the local ENU frame, whose Z is up.
+    const double scale=2/(norm*norm);
+    const double upward=scale*((q.x*q.z-q.w*q.y)*linear.x+(q.y*q.z+q.w*q.x)*linear.y)+
+        (1-scale*(q.x*q.x+q.y*q.y))*linear.z;
+    if (!std::isfinite(upward)) {invalidate();return;}
+    if (stamp==latest) {
+        const auto& previous=future?detour_ascent_future_velocity_:detour_ascent_velocity_;
+        if (upward!=previous.upward) invalidate();
+        return;
+    }
+    auto& destination=future?detour_ascent_future_velocity_:detour_ascent_velocity_;
+    destination={stamp,upward};
 }
 
 void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command) {
     *command={};
     const auto& pose=latest_odometry_.pose.pose.position;
     const auto stamp=latest_odometry_.header.stamp;
-    const auto& measured=latest_odometry_.twist.twist.linear;
     const auto& scan=detour_result_.goals.front();
-    if (!FinitePoint(measured)||std::hypot(pose.x-detour_entry_.x,pose.y-detour_entry_.y)>
-        config_.xy_arrival_tolerance_m) {
+    if (std::hypot(pose.x-detour_entry_.x,pose.y-detour_entry_.y)>config_.xy_arrival_tolerance_m) {
         DetourHumanPause("ascent_vertical_pose_invalid");return;
     }
-    const double measured_speed=std::max(detour_ascent_speed_,
-        std::hypot(std::hypot(measured.x,measured.y),measured.z));
-    const double speed=std::max(measured_speed,detour_previous_ascent_cmd_);
+    AcceptReadyAscentVelocity(now);
+    const auto& measured=detour_ascent_velocity_;
+    if (measured.stamp.isZero()||measured.stamp>now) {
+        DetourHumanPause("ascent_mavros_velocity_unavailable");return;
+    }
+    const double velocity_age=(now-measured.stamp).toSec();
+    if (velocity_age>config_.odometry_timeout_s) {
+        DetourHumanPause("ascent_mavros_velocity_stale");return;
+    }
+    const double speed=std::max(measured.upward,detour_previous_ascent_cmd_);
     const auto& budget=detour_ascent_stop_;
     if (!budget.Valid()||!std::isfinite(speed)||speed>budget.speed) {
         DetourHumanPause("ascent_stopping_bound_invalid");return;
     }
     const double ceiling=std::min(detour_cap_,detour_result_.goals.back().z);
     const double room=ceiling-pose.z-1e-3;
-    const double age=(now-stamp).toSec();
+    const double age=std::max((now-stamp).toSec(),velocity_age);
     if (room < -1e-3 || budget.Distance(speed,age)>std::max(room,0.)+1e-6) {
         DetourHumanPause("ascent_vertical_stopping_space_lost");return;
     }

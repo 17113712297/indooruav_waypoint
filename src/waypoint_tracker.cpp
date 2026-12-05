@@ -736,11 +736,8 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
                     (source_stamp.toNSec() - time_floor.toNSec()) * 1e-9 > max_age;
                 (far ? detour_far_rejections_ : detour_near_rejections_).Remember(source_stamp);
             }
-            if (!detour_odometry_rejected_) {
-                if (detour_branch_ && (!detour_return_ || detour_return_collecting_))
-                    RecordDetourPosition(received_at);
-                UpdateAscentSpeedSample();
-            }
+            if (!detour_odometry_rejected_ && detour_branch_ && (!detour_return_ || detour_return_collecting_))
+                RecordDetourPosition(received_at);
         }
     }
     stale_zero_command_sent_ = false;
