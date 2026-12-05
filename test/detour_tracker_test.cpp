@@ -67,7 +67,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    t.RequestDetour(Request::TRACK);
  };
  const auto deliver=[&](std::uint8_t status,unsigned offset=0,
-                        std::vector<geometry_msgs::Point> goals={},const std::string& sender="/forward_detour",bool settle=true){
+                        std::vector<geometry_msgs::Point> goals={},const std::string& sender="/forward_detour",bool settle=true,bool advance_sample=true){
    if (settle && t.detour_stopping_) {
      geometry_msgs::Twist stop;
      for (int sample=0;sample<3;++sample) {
@@ -75,7 +75,8 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
      }
    }
    const auto q=t.detour_request_;
-   tick(.02);
+   if (advance_sample) tick(.02);
+   else {clock+=.02;ros::Time::setNow(ros::Time(clock));}
    auto r=boost::make_shared<Result>();
    r->task_id=q.task_id;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
    r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
@@ -487,6 +488,99 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
  check(stream.linear.x>0&&stream.linear.z==0,
        "certified post-stop crossing emits level horizontal motion only");
+
+ // Keep source times distinct from callback receipt and control time, as in SITL.
+ const auto ascent_sample=[&](double at,double source,double z) {
+   clock=at;ros::Time::setNow(ros::Time(clock));
+   auto odometry=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+   odometry->header.stamp=ros::Time(source);
+   odometry->pose.pose.position.z=z;
+   t.IngestOdometryLocked(odometry,false,"",{});
+ };
+ const auto command_at=[&](double at) {
+   clock=at;ros::Time::setNow(ros::Time(clock));
+   geometry_msgs::Twist command;
+   ck(t.DetourControl(ros::Time(clock),&command),"continuous ascent owns control");
+   return command;
+ };
+ const auto zero_xyz=[](const geometry_msgs::Twist& command) {
+   return command.linear.x==0&&command.linear.y==0&&command.linear.z==0;
+ };
+ const auto stop_before_permit=[&]() {
+   begin_continuous(4);
+   for(int i=0;i<3;++i) {
+     tick(.045);ck(zero_xyz(command_at(clock)),"physical stop holds zero");
+   }
+   ck(!t.detour_stopping_&&!t.detour_have_result_,"waiting for first ascent permit after stop");
+   return clock;
+ };
+ const double old_timeout=t.config_.odometry_timeout_s;
+ t.config_.odometry_timeout_s=.20;
+ const double waited_from=stop_before_permit();
+ ascent_sample(waited_from+.105,waited_from+.10,4);
+ check(zero_xyz(command_at(waited_from+.11))&&!t.detour_human_,"first waiting frame holds zero");
+ ascent_sample(waited_from+.205,waited_from+.20,4);
+ ascent_sample(waited_from+.305,waited_from+.30,4.001);
+ check(zero_xyz(command_at(waited_from+.31))&&!t.detour_human_,"late permit wait holds zero with new frames");
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);
+ command_at(clock);
+ const auto after_permit=command_at(clock+.035);
+ const double sample_age=(ros::Time(clock)-t.latest_odometry_.header.stamp).toSec();
+ check(!t.detour_human_&&t.detour_have_result_&&after_permit.linear.z>0&&
+       after_permit.linear.z<=t.detour_ascent_stop_.SpeedForDistance(.198,sample_age)+1e-6&&
+       after_permit.linear.x==0&&after_permit.linear.y==0,
+       "delayed permit with continuous odometry emits bounded positive Z");
+ check(t.detour_ascent_speed_>.009&&t.detour_ascent_speed_<.011,
+       "speed sample comes from the last adjacent callback pair, not the stopped baseline");
+ std::cout<<"PASS delayed ascent permit: waited_s=.33 cmd_z_mps="<<after_permit.linear.z
+          <<" xy=0 sampled_z_speed_mps="<<t.detour_ascent_speed_<<"\n";
+
+ const double deferred_from=stop_before_permit();
+ ascent_sample(deferred_from+.10,deferred_from+.10,4);
+ ascent_sample(deferred_from+.20,deferred_from+.20,4);
+ ascent_sample(deferred_from+.30,deferred_from+.30,4.001);
+ clock=deferred_from+.31;ros::Time::setNow(ros::Time(clock));
+ {
+   const auto& request=t.detour_request_;
+   auto result=boost::make_shared<Result>();
+   result->task_id=request.task_id;result->run_revision=request.run_revision;
+   result->route_revision=request.route_revision;result->path_version=request.path_version;
+   result->request_id=request.request_id;result->segment_index=request.segment_index;result->stage=request.stage;
+   result->header.stamp=ros::Time(clock+.003);result->source_stamp=ros::Time(clock-.01);
+   result->valid_until=ros::Time(clock+.17);result->status=Result::ASCENT_CLEAR;
+   result->goals={point(0,0,4),point(0,0,4.20)};
+   auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]="/forward_detour";
+   t.DetourResult(ros::MessageEvent<Result const>(result,headers,ros::Time(clock)));
+ }
+ check(zero_xyz(command_at(clock))&&t.deferred_detour_result_&&!t.detour_have_result_&&!t.detour_human_,
+       "deferred late ascent permit holds zero before ROS clock catch-up");
+ command_at(clock+.004);
+ const auto after_catchup=command_at(clock+.035);
+ check(!t.deferred_detour_result_&&t.detour_have_result_&&!t.detour_human_&&
+       after_catchup.linear.z>0&&after_catchup.linear.x==0&&after_catchup.linear.y==0,
+       "deferred late ascent permit with continuous odometry commands upward after catch-up");
+ std::cout<<"PASS 3 ms simulated clock lead: held zero then cmd_z_mps="<<after_catchup.linear.z<<"\n";
+
+ const double gap_from=stop_before_permit();
+ ascent_sample(gap_from+.21,gap_from+.21,4);
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "a true adjacent source gap pauses even while waiting for a permit");
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)});
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "a later permit cannot release an actual sampling fault");
+ const double stale_from=stop_before_permit();
+ check(zero_xyz(command_at(stale_from+.21))&&t.detour_human_&&!t.detour_have_result_,
+       "expired latest source and receipt still pause without a permit");
+ const double moving_gap_from=stop_before_permit();
+ ascent_sample(moving_gap_from+.10,moving_gap_from+.10,4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,4.20)},"/forward_detour",false,false);
+ command_at(clock);
+ ck(command_at(clock+.035).linear.z>0,"upward control starts before source interruption");
+ ascent_sample(moving_gap_from+.31,moving_gap_from+.31,4.001);
+ check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
+       "a true adjacent source gap revokes already active ascent clearance");
+ std::cout<<"PASS genuine adjacent gap and stale-source controls hold zero and pause\n";
+ t.config_.odometry_timeout_s=old_timeout;
 
  begin_continuous(4.95);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.95),point(0,0,5)});

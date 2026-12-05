@@ -511,6 +511,24 @@ bool WaypointTracker::ValidateDetourOdometry(const ros::Time& now) {
     detour_source_high_=latest_odometry_.header.stamp;
     return true;
 }
+void WaypointTracker::UpdateAscentSpeedSample() {
+    if (state_!=State::RUNNING || !detour_pending_ || detour_human_ || detour_stopping_ ||
+        detour_request_.action!=Request::ASCEND) return;
+
+    // Seeded at physical stop. Follow each qualified odometry sample even
+    // while motion is held waiting for the first (or deferred) clearance.
+    const auto stamp=latest_odometry_.header.stamp;
+    if (stamp<=detour_ascent_pose_stamp_) return;
+    const double elapsed=(stamp-detour_ascent_pose_stamp_).toSec();
+    if (elapsed>config_.odometry_timeout_s) {
+        DetourHumanPause("ascent_speed_sample_gap");return;
+    }
+    const double z=latest_odometry_.pose.pose.position.z;
+    detour_ascent_speed_=std::max(0.,(z-detour_ascent_pose_z_)/elapsed);
+    detour_ascent_pose_z_=z;
+    detour_ascent_pose_stamp_=stamp;
+}
+
 void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command) {
     *command={};
     const auto& pose=latest_odometry_.pose.pose.position;
@@ -520,14 +538,6 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
     if (!FinitePoint(measured)||std::hypot(pose.x-detour_entry_.x,pose.y-detour_entry_.y)>
         config_.xy_arrival_tolerance_m) {
         DetourHumanPause("ascent_vertical_pose_invalid");return;
-    }
-    if (stamp>detour_ascent_pose_stamp_) {
-        const double elapsed=(stamp-detour_ascent_pose_stamp_).toSec();
-        if (elapsed>config_.odometry_timeout_s) {
-            DetourHumanPause("ascent_speed_sample_gap");return;
-        }
-        detour_ascent_speed_=std::max(0.,(pose.z-detour_ascent_pose_z_)/elapsed);
-        detour_ascent_pose_z_=pose.z;detour_ascent_pose_stamp_=stamp;
     }
     const double measured_speed=std::max(detour_ascent_speed_,
         std::hypot(std::hypot(measured.x,measured.y),measured.z));

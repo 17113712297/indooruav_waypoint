@@ -249,6 +249,7 @@ private:
     bool AscentRejoinHeightAllowed(double height) const;
     void ClampProductionAscent(geometry_msgs::Twist* command);
     void LimitDetourVelocity(geometry_msgs::Twist* command);
+    void UpdateAscentSpeedSample();
     void ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command);
     bool detour_scan_ascent_enabled_=false, detour_level_ascent_=false;
     ros::Time detour_ascent_pose_stamp_;
