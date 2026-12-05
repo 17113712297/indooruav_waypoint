@@ -18,12 +18,15 @@
   <arg name="forward_obstacle_pause_config" default=""/>
   <arg name="forward_pause_cloud_frame" default=""/>
   <arg name="forward_detour_enabled" default="false"/>
+  <arg name="detour_scan_ascent" default="false"/>
   <arg name="forward_pause_source_ros_clock" default="false"/>
   <!-- Always reset this launch-owned switch: ROS parameters outlive roslaunch. -->
   <param name="/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled"
          value="$(eval arg('forward_obstacle_pause_config') != '')" type="bool"/>
   <param name="/indooruav_waypoint/waypoint_tracker/forward_detour_enabled"
          value="$(eval arg('forward_detour_enabled') and arg('forward_obstacle_pause_config') != '')" type="bool"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/detour_scan_ascent"
+         value="$(arg detour_scan_ascent)" type="bool"/>
   <group if="$(eval arg('forward_obstacle_pause_config') != '')">
     <include if="$(arg http_patrol)" file="$(find indooruav_avoidance)/launch/livox_observation.launch">
       <arg name="expected_sensor_frame" value="$(arg forward_pause_cloud_frame)"/>

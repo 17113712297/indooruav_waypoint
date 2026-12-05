@@ -1072,8 +1072,9 @@ bool WaypointTracker::StartServiceCallback(
                 EnterRunningLocked();
                 detour_human_ = false;
                 resume_requested_ = true;
-                RequestDetour(detour_branch_ ? indooruav_avoidance::DetourRequest::VERIFY :
-                    indooruav_avoidance::DetourRequest::TRACK);
+                using Request=indooruav_avoidance::DetourRequest;
+                RequestDetour(detour_request_.action==Request::ASCEND ? Request::ASCEND :
+                    detour_branch_ ? Request::VERIFY : Request::TRACK);
                 PublishCruiseStageLocked();
                 return true;
             }

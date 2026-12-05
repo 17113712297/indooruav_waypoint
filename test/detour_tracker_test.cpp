@@ -402,6 +402,66 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  deliver(Result::CLEAR);tick(.25);cmd={};t.DetourControl(ros::Time(clock),&cmd);
  check(t.detour_human_&&cmd.linear.x==0&&cmd.linear.z==0,"expired retreat evidence stops and asks human");
  t.EnterPausedLocked();check(!t.detour_human_,"Core Pause acknowledges human-pause diagnostic latch");
+ // Continuous ascent begins after a measured stop without a top proof.
+ t.detour_scan_ascent_enabled_=true;
+ const auto begin_continuous=[&](double z) {
+   setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
+   t.latest_odometry_.pose.pose.position=point(0,0,z);t.RequestDetour(Request::TRACK);
+   deliver(Result::BLOCKED);
+ };
+ begin_continuous(4);
+ check(t.detour_request_.action==Request::ASCEND&&t.detour_stopping_,
+       "ascent obstruction starts a stopped request for vertical clearance");
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ geometry_msgs::Twist stream;
+ tick(.035);t.DetourControl(ros::Time(clock),&stream);
+ tick(.035);t.DetourControl(ros::Time(clock),&stream);
+ check(stream.linear.z>0&&stream.linear.x==0&&stream.linear.y==0,
+       "fresh vertical-only sweep allows uninterrupted upward commands");
+ const auto ascent_id=t.detour_request_.request_id;
+ t.latest_odometry_.pose.pose.position.z=4.1;
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.1),point(0,0,5)});
+ check(t.detour_request_.request_id==ascent_id&&!t.detour_stopping_,
+       "new vertical evidence renews the same ascent request without stopping");
+ deliver(Result::PLAN_READY,1,{point(2,0,4.1)});
+ check(t.detour_stopping_&&t.detour_request_.handoff&&t.detour_request_.request_id!=ascent_id,
+       "first horizontal proof requests a stopped recheck before binding");
+ deliver(Result::PLAN_READY,1,{point(2,0,4.1)});
+ check(t.detour_request_.action==Request::VERIFY&&t.detour_level_ascent_,
+       "post-stop proof binds a level path for horizontal verification");
+ deliver(Result::CLEAR);
+ tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
+ tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
+ check(stream.linear.x>0&&stream.linear.z==0,
+       "certified post-stop crossing emits level horizontal motion only");
+
+ begin_continuous(4.95);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4.95),point(0,0,5)});
+ tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
+ tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
+ check(stream.linear.z>0&&stream.linear.z<.08,"vertical speed tapers before the start ceiling");
+ t.latest_odometry_.twist.twist.linear.z=.3;
+ tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
+ check(t.detour_human_&&!t.detour_have_result_&&stream.linear.z==0&&
+       t.latest_odometry_.pose.pose.position.z<5,
+       "measured ascent whose stopping distance exceeds headroom stops below the ceiling");
+
+ begin_continuous(4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ deliver(Result::BLOCKED);
+ check(t.detour_human_&&!t.detour_have_result_,"lost upward clearance requires pause");
+ begin_continuous(4);
+ deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+ tick(.21);stream={};t.DetourControl(ros::Time(clock),&stream);
+ check(t.detour_human_&&!t.detour_have_result_&&stream.linear.z==0,
+       "expired vertical observation never renews ascent");
+
+ begin_continuous(4.999);
+ deliver(Result::BLOCKED);
+ check(t.detour_human_&&!t.detour_have_result_&&t.detour_request_.action==Request::ASCEND,
+       "no level crossing at the start limit holds without advancing the route");
+ t.detour_scan_ascent_enabled_=false;
+
  // A certified ascent lift never uses normal Z arrival tolerance or emits XY.
  setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
  t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);

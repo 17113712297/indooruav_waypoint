@@ -232,7 +232,7 @@ private:
     bool ProductionRoute() const;
     bool ProductionStage() const;
     void ResetDetour();
-    void RequestDetour(std::uint8_t action);
+    void RequestDetour(std::uint8_t action, bool ascent_handoff=false);
     void PublishDetourRequest(const ros::Time& now);
     void AwaitDetourStop(const ros::Time& now);
     void DetourResult(const ros::MessageEvent<indooruav_avoidance::DetourResult const>& event);
@@ -247,6 +247,10 @@ private:
     bool AscentRejoinHeightAllowed(double height) const;
     void ClampProductionAscent(geometry_msgs::Twist* command);
     void LimitDetourVelocity(geometry_msgs::Twist* command);
+    void ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command);
+    bool detour_scan_ascent_enabled_=false, detour_level_ascent_=false;
+    ros::Time detour_ascent_pose_stamp_;
+    double detour_ascent_pose_z_=0, detour_ascent_speed_=0;
     bool detour_enabled_ = false;
     std::array<bool, 2> detour_stages_{{false,false}};
     ros::Publisher detour_request_publisher_, detour_status_publisher_;

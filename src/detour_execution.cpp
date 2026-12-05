@@ -52,6 +52,7 @@ void WaypointTracker::DetourRejections::Remember(const ros::Time& stamp) {
 
 void WaypointTracker::SetupDetour() {
     nh_.param("/indooruav_waypoint/waypoint_tracker/forward_detour_enabled",detour_enabled_,false);
+    nh_.param("/indooruav_waypoint/waypoint_tracker/detour_scan_ascent",detour_scan_ascent_enabled_,false);
     if (motion_output_) detour_enabled_=false; // The injected executor retains its own authority.
     if (!detour_enabled_) return;
     config_.publish_memory_route=true;
@@ -84,14 +85,15 @@ void WaypointTracker::ResetDetour() {
     detour_stop_samples_=0;detour_stop_stamp_=ros::Time();detour_source_high_=ros::Time();
     detour_request_={};detour_result_={};detour_lift_complete_=false;
     detour_goals_.clear();detour_trace_.clear();detour_goal_=0;
+    detour_level_ascent_=false;detour_ascent_pose_stamp_=ros::Time();detour_ascent_speed_=0;
 }
-void WaypointTracker::RequestDetour(std::uint8_t action) {
+void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     PublishZeroVelocityCommand();
     ResetLimiters();last_control_time_=ros::Time();
     detour_have_result_=false;detour_pending_=true;
     const auto now=ros::Time::now();
     detour_started_=now;
-    detour_stopping_=action==Request::PLAN||action==Request::VERIFY;
+    detour_stopping_=action==Request::PLAN||action==Request::VERIFY||action==Request::ASCEND;
     detour_stop_started_=now;detour_stop_stamp_=ros::Time();detour_stop_samples_=0;
     Request request;
     request.task_id=task_id_;request.run_revision=tracking_run_;
@@ -100,7 +102,8 @@ void WaypointTracker::RequestDetour(std::uint8_t action) {
     request.stage=static_cast<std::uint8_t>(cruise_progress_.stage());
     request.action=action;request.retreat=detour_return_;request.not_before=now;
     request.arrival_z_tolerance=config_.z_arrival_tolerance_m;
-    if (action==Request::PLAN) {
+    if (action==Request::PLAN || (action==Request::ASCEND&&!detour_branch_)) {
+        detour_lift_complete_=false;detour_level_ascent_=false;
         detour_original_index_=current_index_;
         detour_entry_=latest_odometry_.pose.pose.position;
         detour_cap_=staged_waypoints_.at(enter_source_index_).z_m;
@@ -108,6 +111,14 @@ void WaypointTracker::RequestDetour(std::uint8_t action) {
     }
     detour_cap_=staged_waypoints_.at(enter_source_index_).z_m;
     request.ascent_cap=detour_cap_;
+    if (detour_scan_ascent_enabled_ && request.stage==1 &&
+        (action==Request::TRACK || action==Request::ASCEND))
+        request.ascent_xy_tolerance=config_.xy_arrival_tolerance_m;
+    if (action==Request::ASCEND) {
+        request.handoff=ascent_handoff;
+        request.goals={detour_entry_};
+    }
+    request.level_ascent=action==Request::VERIFY&&detour_level_ascent_&&!detour_return_;
     const auto& route=ActiveRoute();
     const auto boundary=request.stage==1?enter_source_index_:exit_source_index_;
     for (std::size_t i=current_index_;i<route.size()&&route[i].source_index<=boundary;++i) {
@@ -193,6 +204,17 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
         detour_entry_=sample.pose.pose.position;
         detour_roof_z_=detour_entry_.z;
     }
+    if (detour_request_.action==Request::ASCEND) {
+        if (!detour_branch_) {
+            detour_entry_=pose.position;
+            detour_trace_={detour_entry_};
+            detour_request_.goals={detour_entry_};
+            detour_branch_=true;
+        }
+        detour_ascent_pose_stamp_=stamp;
+        detour_ascent_pose_z_=pose.position.z;
+        detour_ascent_speed_=speed;
+    }
     if (detour_request_.action == Request::VERIFY && !detour_return_ && detour_lift_complete_) {
         // Only a measured stop can raise the altitude of the remaining ascent.
         // The new request must certify the resulting level or upward path.
@@ -204,7 +226,7 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
         double minimum_z = settled_z;
         auto remaining = detour_goals_.begin() + detour_goal_;
         for (auto goal = remaining; goal != detour_goals_.end(); ++goal) {
-            minimum_z = std::max(minimum_z, goal->z);
+            minimum_z = detour_level_ascent_ ? settled_z : std::max(minimum_z, goal->z);
             goal->z = minimum_z;
         }
         detour_request_.goals.assign(remaining, detour_goals_.end());
@@ -266,7 +288,44 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
         DetourHumanPause(r.reason.c_str());return;
     }
     if (q.action==Request::TRACK && r.status==Result::BLOCKED) {
-        RequestDetour(Request::PLAN);return;
+        const bool continuous=detour_scan_ascent_enabled_&&q.stage==1;
+        RequestDetour(continuous ? Request::ASCEND : Request::PLAN);return;
+    }
+    if (q.action==Request::ASCEND) {
+        if (detour_have_result_&&r.source_stamp<=detour_result_.source_stamp) return;
+        if (r.status==Result::ASCENT_CLEAR) {
+            if (r.goals.size()!=2 || !FinitePoint(r.goals[0]) || !FinitePoint(r.goals[1]) ||
+                r.goals[0].x!=r.goals[1].x || r.goals[0].y!=r.goals[1].y ||
+                r.goals[1].z<r.goals[0].z || r.goals[1].z>detour_cap_+1e-6) {
+                DetourHumanPause("invalid_vertical_clearance");return;
+            }
+            detour_request_.handoff=false;
+            detour_result_=r;detour_have_result_=true;resume_requested_=false;
+            return;
+        }
+        if (r.status!=Result::PLAN_READY) return;
+        if (r.rejoin_offset>=q.candidates.size()||r.goals.empty()||r.goals.size()>98) {
+            DetourHumanPause("invalid_ascent_crossing");return;
+        }
+        const auto& join=q.candidates[r.rejoin_offset];
+        const double level=r.goals.front().z;
+        const auto& current=latest_odometry_.pose.pose.position;
+        if (!std::isfinite(level)||level>detour_cap_||level>join.z+config_.z_arrival_tolerance_m||
+            std::hypot(r.goals.back().x-join.x,r.goals.back().y-join.y)>config_.xy_arrival_tolerance_m||
+            std::any_of(r.goals.begin(),r.goals.end(),[&](const geometry_msgs::Point& p) {
+                return !FinitePoint(p)||std::abs(p.z-level)>1e-6;
+            })) {
+            DetourHumanPause("invalid_ascent_crossing");return;
+        }
+        if (!q.handoff) {RequestDetour(Request::ASCEND,true);return;}
+        if (std::abs(level-current.z)>config_.z_arrival_tolerance_m) {
+            DetourHumanPause("ascent_crossing_pose_changed");return;
+        }
+        detour_rejoin_index_=current_index_+r.rejoin_offset;
+        detour_goals_=r.goals;detour_goal_=0;detour_level_ascent_=true;
+        detour_lift_complete_=true;detour_lift_z_=current.z;
+        detour_yaw_=GetYawFromQuaternion(latest_odometry_.pose.pose.orientation);
+        RequestDetour(Request::VERIFY);return;
     }
     if (q.action==Request::PLAN) {
         if (r.status!=Result::PLAN_READY) return;
@@ -334,7 +393,7 @@ bool WaypointTracker::DetourReturn() {
 }
 void WaypointTracker::FinishDetourReturn() {
     current_index_=detour_original_index_;
-    detour_return_=false;detour_branch_=false;
+    detour_return_=false;detour_branch_=false;detour_level_ascent_=false;
     detour_pending_=detour_have_result_=false;
     PublishZeroVelocityCommand();PublishDetourStatus("retreat_rejoined");
     EnterReturningLocked();PublishCruiseStageLocked();
@@ -408,6 +467,51 @@ bool WaypointTracker::ValidateDetourOdometry(const ros::Time& now) {
     detour_source_high_=latest_odometry_.header.stamp;
     return true;
 }
+void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msgs::Twist* command) {
+    *command={};
+    const auto& pose=latest_odometry_.pose.pose.position;
+    const auto stamp=latest_odometry_.header.stamp;
+    const auto& measured=latest_odometry_.twist.twist.linear;
+    const auto& scan=detour_result_.goals.front();
+    if (!FinitePoint(measured)||std::hypot(pose.x-detour_entry_.x,pose.y-detour_entry_.y)>
+        config_.xy_arrival_tolerance_m) {
+        DetourHumanPause("ascent_vertical_pose_invalid");return;
+    }
+    if (stamp>detour_ascent_pose_stamp_) {
+        const double elapsed=(stamp-detour_ascent_pose_stamp_).toSec();
+        if (elapsed>config_.odometry_timeout_s) {
+            DetourHumanPause("ascent_speed_sample_gap");return;
+        }
+        detour_ascent_speed_=std::max(0.,(pose.z-detour_ascent_pose_z_)/elapsed);
+        detour_ascent_pose_z_=pose.z;detour_ascent_pose_stamp_=stamp;
+    }
+    const double speed=std::max(detour_ascent_speed_,std::hypot(std::hypot(measured.x,measured.y),measured.z));
+    if (!std::isfinite(detour_response_s_)||detour_response_s_<=0||
+        !std::isfinite(detour_braking_m_)||detour_braking_m_<=0||
+        !std::isfinite(detour_speed_bound_)||detour_speed_bound_<=0||
+        !std::isfinite(config_.z_limits.a_max)||config_.z_limits.a_max<=0||
+        !std::isfinite(config_.control_rate_hz)||config_.control_rate_hz<=0||
+        !std::isfinite(speed)||speed>detour_speed_bound_) {
+        DetourHumanPause("ascent_stopping_bound_invalid");return;
+    }
+    const double ceiling=std::min(detour_cap_,detour_result_.goals.back().z);
+    const double deceleration=std::min(config_.z_limits.a_max,
+        detour_speed_bound_*detour_speed_bound_/(2*detour_braking_m_));
+    const double response=detour_response_s_+1/config_.control_rate_hz+(now-stamp).toSec();
+    const double room=ceiling-pose.z-1e-3;
+    if (room < -1e-3 ||
+        speed*response+speed*speed/(2*deceleration)>std::max(room,0.)+1e-6) {
+        DetourHumanPause("ascent_vertical_stopping_space_lost");return;
+    }
+    if (room<=0 || pose.z<scan.z-1e-6) return;
+    const double allowed=2*room/(response+std::sqrt(response*response+2*room/deceleration));
+    double dt=last_control_time_.isZero()?0.0:(now-last_control_time_).toSec();
+    if (dt<0||dt>kMaxStepDtSeconds) {dt=0;ResetLimiters();}
+    last_control_time_=now;
+    const double target=std::min({config_.z_speed_mps,detour_speed_bound_,allowed});
+    command->linear.z=std::max(0.,std::min(target,z_limiter_.Update(target,dt)));
+}
+
 bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* command) {
     if (!ProductionStage()) return false;
     if (state_!=State::RUNNING && state_!=State::PAUSED) return false;
@@ -440,12 +544,15 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         (now-detour_result_.source_stamp).toSec()>detour_source_age_) {
         DetourHumanPause("detour_evidence_expired");return true;
     }
+    if (detour_request_.action==Request::ASCEND) {
+        ControlContinuousAscent(now,command);return true;
+    }
     if (!detour_branch_) return false;
     if (detour_goal_>=detour_goals_.size()) {DetourHumanPause("detour_goal_missing");return true;}
     const auto& p=latest_odometry_.pose.pose.position;
     const auto& goal=detour_goals_[detour_goal_];
     const bool roof=cruise_progress_.stage()==RouteStage::RoofCruise;
-    const bool lift=!roof && !detour_return_ && detour_goal_==0;
+    const bool lift=!roof && !detour_return_ && !detour_level_ascent_ && detour_goal_==0;
     const bool height_reached = lift ? p.z >= goal.z - 1e-6 && p.z <= detour_cap_ :
         roof || std::abs(goal.z-p.z) <= config_.z_arrival_tolerance_m;
     const bool arrived=std::hypot(goal.x-p.x,goal.y-p.y)<=config_.xy_arrival_tolerance_m &&
@@ -463,7 +570,7 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
             // Only XY rejoin commits the selected original cursor. Ordinary original
             // arrival still owns photos and all boundary/stop side effects.
             current_index_=detour_rejoin_index_;
-            detour_branch_=false;detour_rejoined_=true;
+            detour_branch_=false;detour_rejoined_=true;detour_level_ascent_=false;
             detour_goals_.clear();detour_trace_.clear();
             phase_=Phase::PHASE_ROTATE;
             RequestDetour(Request::TRACK);return true;
@@ -488,7 +595,7 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         ComputeDesiredWorldVelocities(target,detour_phase_,true,false,dt,current_yaw,&vx,&vy,&vz,&yaw,&ignored);
     }
     TransformWorldFluVelocityToBodyFlu(vx,vy,current_yaw,&command->linear.x,&command->linear.y);
-    command->linear.z=roof?0.0:vz;command->angular.z=0.0;
+    command->linear.z=(roof||(detour_level_ascent_&&!detour_return_))?0.0:vz;command->angular.z=0.0;
     LimitDetourVelocity(command);
     if (!FinitePoint(command->linear)||!std::isfinite(command->angular.z)) {
         *command={};DetourHumanPause("detour_nonfinite_command");
