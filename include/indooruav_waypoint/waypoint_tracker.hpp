@@ -242,6 +242,7 @@ private:
     void DetourHumanPause(const char* reason);
     void PublishDetourStatus(const char* reason);
     bool DetourControl(const ros::Time& now, geometry_msgs::Twist* command);
+    bool DetourDepartureOnRoute(std::size_t segment, const geometry_msgs::Point& goal) const;
     bool DetourReturn();
     void RecordDetourPosition(const ros::Time& now, double minimum_distance = .03);
     bool DetourOdometryIsValid(const ros::Time& now) const;
@@ -273,6 +274,9 @@ private:
     indooruav_avoidance::DetourResult::ConstPtr deferred_detour_result_;
     ros::SteadyTime deferred_detour_deadline_;
     bool detour_pending_ = false, detour_have_result_ = false;
+    bool detour_departure_selected_ = false;
+    std::size_t detour_departure_segment_ = 0;
+    geometry_msgs::Point detour_departure_goal_;
     bool detour_human_ = false, detour_return_ = false;
     bool detour_branch_ = false, detour_rejoined_ = false;
     std::uint64_t detour_sequence_ = 0;

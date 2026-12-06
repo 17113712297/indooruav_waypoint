@@ -1265,6 +1265,7 @@ void WaypointTracker::EnterPausedLocked() {
     if (ProductionRoute() && !reverse_) {
         if (detour_branch_ && !detour_return_) RecordDetourPosition(ros::Time::now());
         detour_have_result_ = false;
+        detour_departure_selected_ = false;
         deferred_detour_result_.reset();
         detour_human_ = false;
         detour_pending_ = true;
@@ -1676,7 +1677,19 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                                 (original.source_index == exit_source_index_ || original.source_index == enter_source_index_)
                             : (stage == RouteStage::Ascent && original.source_index == enter_source_index_) ||
                                 (stage == RouteStage::RoofCruise && original.source_index == exit_source_index_);
-                        const Waypoint target = temporary ? TemporaryTargetLocked() : original;
+                        const bool approach = !reverse && !temporary && detour_departure_selected_ &&
+                            detour_have_result_ && detour_request_.action==indooruav_avoidance::DetourRequest::TRACK &&
+                            stage==RouteStage::Ascent;
+                        const bool departure_target = approach && current_index_==detour_departure_segment_;
+                        const bool departure_pass = approach && current_index_<detour_departure_segment_;
+                        Waypoint target = temporary ? TemporaryTargetLocked() : original;
+                        if (departure_pass) target.stop=false;
+                        if (departure_target) {
+                            target.stop=true;
+                            target.x_m=detour_departure_goal_.x;
+                            target.y_m=detour_departure_goal_.y;
+                            target.z_m=detour_departure_goal_.z;
+                        }
                         const bool final_original = !reverse && !temporary && current_index_ + 1 == route.size();
                         const bool precise_arrival = temporary || boundary ||
                             (observable_boundaries_ && final_original) ||
@@ -1694,6 +1707,11 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                             ComputeDesiredWorldVelocities(target, temporary ? temporary_phase_ : phase_,
                                 precise_arrival, check_return_corridor, dt, current_yaw,
                                 &vx_world, &vy_world, &vz_world, &vyaw, &arrived);
+                            if (departure_pass && arrived) {
+                                const auto& p=latest_odometry_.pose.pose.position;
+                                arrived=std::hypot(original.x_m-p.x,original.y_m-p.y)<=config_.xy_arrival_tolerance_m&&
+                                    std::abs(original.z_m-p.z)<=config_.z_arrival_tolerance_m;
+                            }
                         }
 
                         bool submitted = !handoff || arrived;
@@ -1719,10 +1737,10 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                         } else if (temporary) {
                             if (arrived) AdvanceTemporaryLocked();
                             publish_desired_step = true;
-                        } else if (arrived) {
+                        } else if (arrived && !departure_target) {
                             detour_rejoined_ = false;
                             const std::size_t old_index = current_index_;
-                            const bool current_is_stop = route[current_index_].stop;
+                            const bool current_is_stop = original.stop && !departure_pass;
 
                             if (reverse) {
                                 // ── 返航方向：索引递减，到 index 0 即回到第一个停留点 ──

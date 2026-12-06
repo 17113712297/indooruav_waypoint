@@ -81,6 +81,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    auto r=boost::make_shared<Result>();
    r->task_id=q.task_id;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
    r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
+   r->header.frame_id=q.header.frame_id;
    r->header.stamp=ros::Time(clock);r->source_stamp=ros::Time(clock-.005);
    r->valid_until=ros::Time(clock+.2);r->status=status;r->rejoin_offset=offset;r->goals=goals;r->reason=reason;
    auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]=sender;
@@ -526,6 +527,76 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(!t.detour_human_&&!t.detour_have_result_&&t.detour_stopping_&&
        t.detour_request_.action==Request::ASCEND&&t.detour_request_.header.stamp.isZero(),
        "selected departure uses the existing measured-stop barrier");
+ const auto entry_before_approach=t.enter_source_index_;
+ const auto b_stop=t.mission_waypoints_[1].stop;
+ t.enter_source_index_=4;
+ const auto departure=point(1.5,0,5);
+ const auto begin_approach=[&] {
+   setup();t.cruise_progress_.Begin(4,5,{});t.current_index_=1;
+   t.mission_waypoints_[1].stop=true;t.mission_waypoints_[1].stop_number=2;
+   t.stop_action_pending_=false;t.phase_=Tracker::Phase::PHASE_MOVE;
+   t.latest_odometry_.pose.pose.position=point(.25,0,5);
+   t.RequestDetour(Request::TRACK);
+   deliver(Result::CLEAR,2,{departure},"/forward_detour",true,true,"ascent_departure_approach");
+ };
+ begin_approach();
+ t.latest_odometry_.pose.pose.position=point(1,0,5);tick(.035);
+ t.RunControlStep(ros::Time(clock));
+ check(!t.stop_action_pending_&&t.current_index_==2&&t.mission_waypoints_[1].stop,
+       "a fixed departure must pass stop B on the original route without taking its photo");
+ tick(.035);t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_request_.action==Request::TRACK&&t.detour_request_.segment_index==2&&
+       t.detour_request_.goals==std::vector<geometry_msgs::Point>{departure}&&t.detour_request_.rejoin_offset==2,
+       "next-leg TRACK carries the same departure point for the next fresh permit");
+ deliver(Result::CLEAR,2,{departure},"/forward_detour",true,true,"ascent_departure_approach");
+ t.latest_odometry_.pose.pose.position=point(1.25,0,5);tick(.035);
+ t.RunControlStep(ros::Time(clock));
+ check(t.detour_request_.action==Request::TRACK&&t.current_index_==2,
+       "a valid proposal cannot start ASCEND before reaching C");
+ t.latest_odometry_.pose.pose.position=departure;tick(.035);
+ t.RunControlStep(ros::Time(clock));
+ check(t.detour_request_.action==Request::ASCEND&&t.detour_stopping_&&
+       t.detour_request_.header.stamp.isZero()&&t.current_index_==2&&!t.stop_action_pending_,
+       "arrival at C stops for a new ASCEND proof without advancing the original waypoint");
+ for (int sample=0;sample<3;++sample) {
+   tick(.045);t.DetourControl(ros::Time(clock),&held);
+ }
+ check(!t.detour_stopping_&&t.detour_request_.goals.size()==2&&
+       t.detour_request_.goals.front()==departure&&t.detour_request_.goals.back()==departure&&
+       !t.detour_have_result_, "measured stop at C binds the frozen target and needs fresh vertical clearance");
+
+ begin_approach();
+ t.latest_odometry_.pose.pose.position=point(1,0,5);tick(.035);
+ t.RunControlStep(ros::Time(clock));
+ tick(.035);t.DetourControl(ros::Time(clock),&held);
+ deliver(Result::CLEAR,2,{departure},"/forward_detour",true,true,"ascent_departure_approach");
+ t.latest_odometry_.pose.pose.position=point(1.72,0,5);tick(.035);
+ held={};
+ check(t.DetourControl(ros::Time(clock),&held)&&t.detour_human_&&held.linear.x==0&&t.current_index_==2,
+       "passing C outside arrival tolerance must stop instead of commanding back toward C");
+
+ begin_approach();
+ deliver(Result::CLEAR,2,{point(1.6,0,5)},"/forward_detour",true,true,"ascent_departure_approach");
+ check(t.detour_human_&&!t.detour_have_result_,
+       "an otherwise valid replacement point cannot silently move the active departure");
+ begin_approach();deliver(Result::BLOCKED,0,{},"/forward_detour",true,true,"ascent_departure_unavailable");
+ check(t.detour_human_&&!t.detour_have_result_&&t.detour_request_.action==Request::TRACK,
+       "real route blockage stops a fixed approach instead of starting ascent at B");
+ begin_approach();tick(.60);held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&!t.detour_have_result_&&held.linear.x==0,
+       "expired TRACK permission still stops a fixed approach");
+ begin_approach();t.latest_odometry_.header.frame_id="wrong";
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&!t.detour_have_result_&&held.linear.x==0,
+       "failed localization still stops a fixed approach");
+ begin_approach();deliver(Result::CLEAR);
+ t.latest_odometry_.pose.pose.position=point(1,0,5);tick(.035);
+ t.RunControlStep(ros::Time(clock));
+ check(t.stop_action_pending_&&t.current_index_==1,
+       "confirmed clear route removes proposal and restores ordinary stop B");
+ t.stop_action_pending_=false;t.mission_waypoints_[1].stop=b_stop;
+ t.enter_source_index_=entry_before_approach;
+
  begin_continuous(4);
  check(t.detour_request_.action==Request::ASCEND&&t.detour_stopping_,
        "ascent obstruction starts a stopped request for vertical clearance");

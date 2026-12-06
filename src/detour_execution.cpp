@@ -131,6 +131,7 @@ void WaypointTracker::ResetDetour() {
     detour_branch_=detour_rejoined_=detour_stopping_=detour_return_collecting_=false;
     detour_stop_samples_=0;detour_stop_stamp_=ros::Time();detour_source_high_=ros::Time();
     detour_request_={};detour_result_={};detour_lift_complete_=false;
+    detour_departure_selected_=false;
     deferred_detour_result_.reset();
     detour_goals_.clear();detour_trace_.clear();detour_goal_=0;
     detour_level_ascent_=false;
@@ -153,6 +154,18 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     request.stage=static_cast<std::uint8_t>(cruise_progress_.stage());
     request.action=action;request.retreat=detour_return_;request.not_before=now;
     request.arrival_z_tolerance=config_.z_arrival_tolerance_m;
+    const auto& previous=detour_request_;
+    const bool same_approach=detour_departure_selected_&&previous.action==Request::TRACK&&
+        request.stage==1&&!request.retreat&&request.task_id==previous.task_id&&
+        request.run_revision==previous.run_revision&&request.route_revision==previous.route_revision&&
+        request.path_version==previous.path_version;
+    const bool continuing_departure=same_approach&&action==Request::TRACK&&
+        request.segment_index==previous.segment_index+1&&request.segment_index<=detour_departure_segment_;
+    const bool reached_departure=same_approach&&action==Request::ASCEND&&
+        request.segment_index==previous.segment_index&&request.segment_index==detour_departure_segment_;
+    if (continuing_departure||reached_departure) request.rejoin_offset=detour_departure_segment_;
+    if (continuing_departure) request.goals={detour_departure_goal_};
+    detour_departure_selected_=continuing_departure;
     if (action==Request::PLAN || (action==Request::ASCEND&&!detour_branch_)) {
         detour_lift_complete_=false;detour_level_ascent_=false;
         detour_original_index_=current_index_;
@@ -168,6 +181,7 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     if (action==Request::ASCEND) {
         request.handoff=ascent_handoff;
         request.goals={detour_entry_};
+        if (reached_departure) request.goals.push_back(detour_departure_goal_);
     }
     request.level_ascent=action==Request::VERIFY&&detour_level_ascent_&&!detour_return_;
     const auto& route=ActiveRoute();
@@ -259,7 +273,7 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
         if (!detour_branch_) {
             detour_entry_=pose.position;
             detour_trace_={detour_entry_};
-            detour_request_.goals={detour_entry_};
+            detour_request_.goals.front()=detour_entry_;
             detour_branch_=true;
         }
         detour_previous_ascent_cmd_=0;
@@ -314,6 +328,7 @@ void WaypointTracker::PublishDetourStatus(const char* reason) {
 }
 void WaypointTracker::DetourHumanPause(const char* reason) {
     detour_human_=true;detour_have_result_=false;resume_requested_=false;
+    detour_departure_selected_=false;
     deferred_detour_result_.reset();
     PublishZeroVelocityCommand();ResetLimiters();last_control_time_=ros::Time();
     PublishDetourStatus(reason);
@@ -404,7 +419,7 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
         DetourHumanPause(r.reason.c_str());return;
     }
     if (q.action==Request::TRACK && r.status==Result::BLOCKED) {
-        if (r.reason=="ascent_departure_unavailable") {
+        if (detour_departure_selected_||r.reason=="ascent_departure_unavailable") {
             DetourHumanPause(r.reason.c_str());return;
         }
         const bool continuous=detour_scan_ascent_enabled_&&q.stage==1;
@@ -480,9 +495,47 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
         RequestDetour(Request::VERIFY);return;
     }
     if (r.status!=Result::CLEAR) return;
+    if (q.action==Request::TRACK&&q.stage==1&&detour_scan_ascent_enabled_) {
+        if (detour_have_result_&&(r.source_stamp<detour_result_.source_stamp||
+            (r.source_stamp==detour_result_.source_stamp&&r.header.stamp<detour_result_.header.stamp))) return;
+        if (r.reason=="ascent_departure_approach") {
+            if (r.header.frame_id!=q.header.frame_id||r.goals.size()!=1||
+                !DetourDepartureOnRoute(r.rejoin_offset,r.goals.front())||
+                (detour_departure_selected_&&(r.rejoin_offset!=detour_departure_segment_||
+                    r.goals.front()!=detour_departure_goal_))) {
+                DetourHumanPause("invalid_ascent_departure_approach");return;
+            }
+            detour_departure_selected_=true;
+            detour_departure_segment_=r.rejoin_offset;
+            detour_departure_goal_=r.goals.front();
+            detour_request_.goals=r.goals;
+            detour_request_.rejoin_offset=r.rejoin_offset;
+        } else {
+            detour_departure_selected_=false;
+            detour_request_.goals.clear();
+            detour_request_.rejoin_offset=0;
+        }
+    }
     detour_result_=r;detour_have_result_=true;
     resume_requested_=false;
 }
+bool WaypointTracker::DetourDepartureOnRoute(std::size_t segment, const geometry_msgs::Point& goal) const {
+    const auto& route=ActiveRoute();
+    if (!FinitePoint(goal)||segment<current_index_||segment>=route.size()||
+        route[segment].source_index>enter_source_index_||(segment==0&&memory_path_.poses.empty())) return false;
+    const auto point=[](const Waypoint& w) {
+        geometry_msgs::Point p;p.x=w.x_m;p.y=w.y_m;p.z=w.z_m;return p;
+    };
+    const auto start=segment==0?memory_path_.poses.front().pose.position:point(route[segment-1]);
+    const auto end=point(route[segment]);
+    const double dx=end.x-start.x,dy=end.y-start.y,dz=end.z-start.z;
+    const double length2=dx*dx+dy*dy+dz*dz;
+    if (length2<1e-12) return false;
+    const double fraction=((goal.x-start.x)*dx+(goal.y-start.y)*dy+(goal.z-start.z)*dz)/length2;
+    return fraction>0&&fraction<1&&std::hypot(std::hypot(goal.x-start.x-fraction*dx,
+        goal.y-start.y-fraction*dy),goal.z-start.z-fraction*dz)<=1e-6;
+}
+
 void WaypointTracker::RecordDetourPosition(const ros::Time& now, double minimum_distance) {
     if (!DetourOdometryIsValid(now)) return;
     const auto& p = latest_odometry_.pose.pose.position;
@@ -749,7 +802,25 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
     if (detour_request_.action==Request::ASCEND) {
         ControlContinuousAscent(now,command);return true;
     }
-    if (!detour_branch_) return false;
+    if (!detour_branch_) {
+        if (detour_departure_selected_&&detour_request_.action==Request::TRACK&&
+            current_index_==detour_departure_segment_) {
+            const auto& position=latest_odometry_.pose.pose.position;
+            const auto& goal=detour_departure_goal_;
+            const double dx=position.x-goal.x,dy=position.y-goal.y,dz=position.z-goal.z;
+            if (std::hypot(dx,dy)<=config_.xy_arrival_tolerance_m&&
+                std::abs(dz)<=config_.z_arrival_tolerance_m) {
+                RequestDetour(Request::ASCEND);
+                PublishDetourStatus("ascent_departure_arrived");
+                return true;
+            }
+            const auto& next=ActiveRoute().at(current_index_);
+            if (dx*(next.x_m-goal.x)+dy*(next.y_m-goal.y)+dz*(next.z_m-goal.z)>0) {
+                DetourHumanPause("ascent_departure_overshot");return true;
+            }
+        }
+        return false;
+    }
     if (detour_goal_>=detour_goals_.size()) {DetourHumanPause("detour_goal_missing");return true;}
     const auto& p=latest_odometry_.pose.pose.position;
     const auto& goal=detour_goals_[detour_goal_];
