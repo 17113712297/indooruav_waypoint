@@ -236,6 +236,8 @@ private:
     void RequestDetour(std::uint8_t action, bool ascent_handoff=false);
     void PublishDetourRequest(const ros::Time& now);
     void AwaitDetourStop(const ros::Time& now);
+    bool DetourStopMeasured(const ros::Time& now);
+    void CompleteDetourStop(const ros::Time& now);
     void DetourResult(const ros::MessageEvent<indooruav_avoidance::DetourResult const>& event);
     void ApplyDetourResultLocked(const indooruav_avoidance::DetourResult& result, const ros::Time& now);
     bool AscentClearanceShapeIsValid(const indooruav_avoidance::DetourResult& result) const;
@@ -275,6 +277,7 @@ private:
     ros::SteadyTime deferred_detour_deadline_;
     bool detour_pending_ = false, detour_have_result_ = false;
     bool detour_departure_selected_ = false;
+    bool detour_departure_correcting_ = false, detour_departure_settling_ = false;
     std::size_t detour_departure_segment_ = 0;
     geometry_msgs::Point detour_departure_goal_;
     bool detour_human_ = false, detour_return_ = false;

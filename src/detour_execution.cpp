@@ -12,6 +12,7 @@ using Request = indooruav_avoidance::DetourRequest;
 using Result = indooruav_avoidance::DetourResult;
 // Fixed command cap for the isolated simulator run.
 constexpr double kAscentCommandLimitMps = .30;
+constexpr double kDepartureCorrectionMaxSpeedMps = .15;
 template<class Point> bool FinitePoint(const Point& p) {
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
 }
@@ -84,9 +85,12 @@ void WaypointTracker::SetupDetour() {
     detour_ascent_stop_.speed=detector_speed>0?std::min(braking_base,detector_speed):braking_base;
     detour_ascent_stop_.control_period=1/config_.control_rate_hz;
     detour_ascent_stop_.acceleration=config_.z_limits.a_max;
-    if (detour_scan_ascent_enabled_&&detour_stages_[0]&&detour_ascent_xy_correction_enabled_) {
+    const bool scan_ascent=detour_scan_ascent_enabled_&&detour_stages_[0];
+    if (scan_ascent) {
         nh_.param("/forward_detour/ascent_xy_pause_distance_m",detour_ascent_xy_pause_distance_m_,
             indooruav_avoidance::spatial::kDefaultAscentXYPauseDistanceM);
+    }
+    if (scan_ascent&&detour_ascent_xy_correction_enabled_) {
         if (!std::isfinite(config_.xy_arrival_tolerance_m)||config_.xy_arrival_tolerance_m<=0||
             !std::isfinite(detour_ascent_xy_pause_distance_m_)||
             detour_ascent_xy_pause_distance_m_<=config_.xy_arrival_tolerance_m)
@@ -97,7 +101,7 @@ void WaypointTracker::SetupDetour() {
         ROS_INFO_STREAM("ASCENT_XY_CONFIG tracker speed_cap_mps="<<config_.xy_speed_mps
             <<" deadband_m="<<config_.xy_arrival_tolerance_m<<" pause_distance_m="<<detour_ascent_xy_pause_distance_m_);
     }
-    if (detour_scan_ascent_enabled_&&detour_stages_[0]) {
+    if (scan_ascent) {
         const auto topic=nh_.param<std::string>(
             "/indooruav_waypoint/waypoint_tracker/ascend_mavros_odometry_topic",
             "/mavros/local_position/odom");
@@ -131,7 +135,7 @@ void WaypointTracker::ResetDetour() {
     detour_branch_=detour_rejoined_=detour_stopping_=detour_return_collecting_=false;
     detour_stop_samples_=0;detour_stop_stamp_=ros::Time();detour_source_high_=ros::Time();
     detour_request_={};detour_result_={};detour_lift_complete_=false;
-    detour_departure_selected_=false;
+    detour_departure_selected_=detour_departure_correcting_=detour_departure_settling_=false;
     deferred_detour_result_.reset();
     detour_goals_.clear();detour_trace_.clear();detour_goal_=0;
     detour_level_ascent_=false;
@@ -166,6 +170,7 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     if (continuing_departure||reached_departure) request.rejoin_offset=detour_departure_segment_;
     if (continuing_departure) request.goals={detour_departure_goal_};
     detour_departure_selected_=continuing_departure;
+    detour_departure_correcting_=detour_departure_settling_=false;
     if (action==Request::PLAN || (action==Request::ASCEND&&!detour_branch_)) {
         detour_lift_complete_=false;detour_level_ascent_=false;
         detour_original_index_=current_index_;
@@ -218,16 +223,16 @@ void WaypointTracker::PublishDetourRequest(const ros::Time& now) {
     detour_request_.header.stamp=now;detour_request_.header.frame_id=latest_odometry_.header.frame_id;
     detour_request_publisher_.publish(detour_request_);
 }
-void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
+bool WaypointTracker::DetourStopMeasured(const ros::Time& now) {
     if (now<detour_stop_started_ || (now-detour_stop_started_).toSec()>5.0) {
-        DetourHumanPause("detour_physical_stop_timeout");return;
+        DetourHumanPause("detour_physical_stop_timeout");return false;
     }
     const auto& sample=latest_odometry_;
     const auto stamp=sample.header.stamp;
-    if (stamp.isZero() || stamp<=detour_stop_started_ || stamp==detour_stop_stamp_) return;
+    if (stamp.isZero() || stamp<=detour_stop_started_ || stamp==detour_stop_stamp_) return false;
     if (stamp>now || (now-stamp).toSec()>config_.odometry_timeout_s ||
         (!detour_stop_stamp_.isZero() && stamp<detour_stop_stamp_)) {
-        DetourHumanPause("detour_stop_odometry_invalid");return;
+        DetourHumanPause("detour_stop_odometry_invalid");return false;
     }
     // The physical Localizer publishes pose-only odometry. A default-zero
     // Twist therefore cannot by itself establish that the vehicle has stopped.
@@ -235,15 +240,15 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
     const auto& q = pose.orientation;
     const double norm = std::hypot(std::hypot(q.x, q.y), std::hypot(q.z, q.w));
     if (!FinitePoint(pose.position) || !std::isfinite(norm) || std::abs(norm - 1.) > .01) {
-        DetourHumanPause("detour_stop_pose_invalid");return;
+        DetourHumanPause("detour_stop_pose_invalid");return false;
     }
     if (detour_stop_stamp_.isZero()) {
         detour_stop_stamp_ = stamp;
         detour_stop_pose_ = pose;
-        return;
+        return false;
     }
     const double elapsed = (stamp - detour_stop_stamp_).toSec();
-    if (elapsed < .02) return;
+    if (elapsed < .02) return false;
     const auto& previous = detour_stop_pose_.orientation;
     const double previous_norm = std::hypot(std::hypot(previous.x, previous.y),
                                              std::hypot(previous.z, previous.w));
@@ -255,18 +260,26 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
     detour_stop_pose_ = pose;
     const auto& v=sample.twist.twist.linear;
     const auto& w=sample.twist.twist.angular;
-    if (!FinitePoint(v)||!FinitePoint(w)) {DetourHumanPause("detour_stop_twist_invalid");return;}
+    if (!FinitePoint(v)||!FinitePoint(w)) {DetourHumanPause("detour_stop_twist_invalid");return false;}
     const double speed = std::max(position_speed, std::hypot(std::hypot(v.x,v.y),v.z));
     const double angular = std::max(rotation_speed, std::hypot(std::hypot(w.x,w.y),w.z));
     if (speed>.05 || angular>.10 || elapsed>config_.odometry_timeout_s) {
-        detour_stop_samples_=0;return;
+        detour_stop_samples_=0;return false;
     }
-    if (++detour_stop_samples_<2) return;
+    return ++detour_stop_samples_>=2;
+}
+
+void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
+    if (DetourStopMeasured(now)) CompleteDetourStop(now);
+}
+
+void WaypointTracker::CompleteDetourStop(const ros::Time& now) {
+    const auto& pose=latest_odometry_.pose.pose;
     // The first accepted scan must be newer than the measured, post-zero stop.
     // No request was sent while slowing, so this request identity binds only
     // the now-stationary pose and the new source-data barrier.
     if (detour_request_.action==Request::PLAN) {
-        detour_entry_=sample.pose.pose.position;
+        detour_entry_=pose.position;
         detour_roof_z_=detour_entry_.z;
     }
     if (detour_request_.action==Request::ASCEND) {
@@ -297,7 +310,7 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
     if (detour_return_collecting_) {
         // Include the exact stopped endpoint as well as every eligible paused
         // and braking sample. The reverse path is immutable after this barrier.
-        const auto& position=sample.pose.pose.position;
+        const auto& position=pose.position;
         RecordDetourPosition(now, 1e-6);
         if (cruise_progress_.stage()==RouteStage::Ascent) {
             for (const auto& p:detour_trace_) if (p.z<position.z-1e-6) {
@@ -328,7 +341,7 @@ void WaypointTracker::PublishDetourStatus(const char* reason) {
 }
 void WaypointTracker::DetourHumanPause(const char* reason) {
     detour_human_=true;detour_have_result_=false;resume_requested_=false;
-    detour_departure_selected_=false;
+    detour_departure_selected_=detour_departure_correcting_=detour_departure_settling_=false;
     deferred_detour_result_.reset();
     PublishZeroVelocityCommand();ResetLimiters();last_control_time_=ros::Time();
     PublishDetourStatus(reason);
@@ -511,7 +524,7 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
             detour_request_.goals=r.goals;
             detour_request_.rejoin_offset=r.rejoin_offset;
         } else {
-            detour_departure_selected_=false;
+            detour_departure_selected_=detour_departure_correcting_=detour_departure_settling_=false;
             detour_request_.goals.clear();
             detour_request_.rejoin_offset=0;
         }
@@ -808,15 +821,43 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
             const auto& position=latest_odometry_.pose.pose.position;
             const auto& goal=detour_departure_goal_;
             const double dx=position.x-goal.x,dy=position.y-goal.y,dz=position.z-goal.z;
-            if (std::hypot(dx,dy)<=config_.xy_arrival_tolerance_m&&
-                std::abs(dz)<=config_.z_arrival_tolerance_m) {
-                RequestDetour(Request::ASCEND);
-                PublishDetourStatus("ascent_departure_arrived");
+            const double xy_error=std::hypot(dx,dy);
+            const bool altitude_reached=std::abs(dz)<=config_.z_arrival_tolerance_m;
+            if (xy_error<=config_.xy_arrival_tolerance_m&&altitude_reached) {
+                if (!detour_departure_settling_) {
+                    detour_departure_settling_=true;
+                    detour_stop_started_=now;
+                    detour_stop_stamp_=ros::Time();
+                    detour_stop_samples_=0;
+                    ResetLimiters();
+                    last_control_time_=ros::Time();
+                }
+                if (DetourStopMeasured(now)) {
+                    RequestDetour(Request::ASCEND);
+                    CompleteDetourStop(now);
+                    PublishDetourStatus("ascent_departure_arrived");
+                }
                 return true;
             }
             const auto& next=ActiveRoute().at(current_index_);
-            if (dx*(next.x_m-goal.x)+dy*(next.y_m-goal.y)+dz*(next.z_m-goal.z)>0) {
-                DetourHumanPause("ascent_departure_overshot");return true;
+            const bool past_goal=dx*(next.x_m-goal.x)+dy*(next.y_m-goal.y)+dz*(next.z_m-goal.z)>0;
+            if (detour_departure_settling_||detour_departure_correcting_||past_goal) {
+                detour_departure_settling_=false;
+                if (!altitude_reached||!(xy_error<detour_ascent_xy_pause_distance_m_)) {
+                    DetourHumanPause("ascent_departure_overshot");return true;
+                }
+                if (!detour_departure_correcting_) {
+                    detour_departure_correcting_=true;
+                    PublishDetourStatus("ascent_departure_correcting");
+                }
+                // Correct horizontally under the current TRACK permit. Stay
+                // in correction until arrival even if we recross the plane.
+                const double speed=std::min({kDepartureCorrectionMaxSpeedMps,config_.xy_speed_mps,
+                    config_.kp_xy*xy_error});
+                const double yaw=GetYawFromQuaternion(latest_odometry_.pose.pose.orientation);
+                TransformWorldFluVelocityToBodyFlu(-speed*dx/xy_error,-speed*dy/xy_error,yaw,
+                    &command->linear.x,&command->linear.y);
+                return true;
             }
         }
         return false;

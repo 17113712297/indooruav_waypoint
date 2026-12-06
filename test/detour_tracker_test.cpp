@@ -555,25 +555,110 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "a valid proposal cannot start ASCEND before reaching C");
  t.latest_odometry_.pose.pose.position=departure;tick(.035);
  t.RunControlStep(ros::Time(clock));
- check(t.detour_request_.action==Request::ASCEND&&t.detour_stopping_&&
-       t.detour_request_.header.stamp.isZero()&&t.current_index_==2&&!t.stop_action_pending_,
-       "arrival at C stops for a new ASCEND proof without advancing the original waypoint");
+ check(t.detour_request_.action==Request::TRACK&&t.current_index_==2&&!t.stop_action_pending_,
+       "entering the C band keeps TRACK active until the aircraft is measured stopped");
  for (int sample=0;sample<3;++sample) {
+   deliver(Result::CLEAR,2,{departure},"/forward_detour",true,true,"ascent_departure_approach");
    tick(.045);t.DetourControl(ros::Time(clock),&held);
  }
- check(!t.detour_stopping_&&t.detour_request_.goals.size()==2&&
+ check(!t.detour_stopping_&&t.detour_request_.action==Request::ASCEND&&t.detour_request_.goals.size()==2&&
        t.detour_request_.goals.front()==departure&&t.detour_request_.goals.back()==departure&&
        !t.detour_have_result_, "measured stop at C binds the frozen target and needs fresh vertical clearance");
 
+ const auto saved_pause_distance=t.detour_ascent_xy_pause_distance_m_;
+ t.detour_ascent_xy_pause_distance_m_=.30;
  begin_approach();
  t.latest_odometry_.pose.pose.position=point(1,0,5);tick(.035);
  t.RunControlStep(ros::Time(clock));
  tick(.035);t.DetourControl(ros::Time(clock),&held);
  deliver(Result::CLEAR,2,{departure},"/forward_detour",true,true,"ascent_departure_approach");
- t.latest_odometry_.pose.pose.position=point(1.72,0,5);tick(.035);
+ t.latest_odometry_.pose.pose.position=point(1.81,0,5);tick(.035);
  held={};
  check(t.DetourControl(ros::Time(clock),&held)&&t.detour_human_&&held.linear.x==0&&t.current_index_==2,
-       "passing C outside arrival tolerance must stop instead of commanding back toward C");
+       "passing C beyond the nearby correction limit still stops");
+
+ // box-far-r2, 63.678 s. Capture the original leg and actual position
+ // that crossed the plane through C while still outside the XY arrival band.
+ const auto saved_waypoints=t.mission_waypoints_;
+ const auto saved_xy_arrival=t.config_.xy_arrival_tolerance_m;
+ const auto saved_z_arrival=t.config_.z_arrival_tolerance_m;
+ const auto saved_xy_gain=t.config_.kp_xy;
+ t.config_.kp_xy=.50;
+ t.config_.xy_arrival_tolerance_m=.10;
+ t.config_.z_arrival_tolerance_m=.10;
+ constexpr double box_far_b_y=1.0329032259;
+ constexpr double box_far_next_y=.4961290333;
+ constexpr double box_far_c_x=1.803327;
+ const auto box_far_c=point(box_far_c_x,box_far_b_y+(box_far_c_x-.5)/2.4*(box_far_next_y-box_far_b_y),3.15);
+ const auto box_far_overshoot=point(1.8355,.8624,3.1321);
+ const auto box_far_setup=[&] {
+   setup();t.cruise_progress_.Begin(4,5,{});t.current_index_=2;
+   t.mission_waypoints_[1].x_m=.5;t.mission_waypoints_[1].y_m=box_far_b_y;t.mission_waypoints_[1].z_m=3.15;
+   t.mission_waypoints_[2].x_m=2.9;t.mission_waypoints_[2].y_m=box_far_next_y;t.mission_waypoints_[2].z_m=3.15;
+   t.latest_odometry_.pose.pose.position=box_far_overshoot;
+   t.RequestDetour(Request::TRACK);
+   deliver(Result::CLEAR,2,{box_far_c},"/forward_detour",true,true,"ascent_departure_approach");
+   held={};t.DetourControl(ros::Time(clock),&held);
+ };
+ box_far_setup();
+ const auto correction_request=t.detour_request_.request_id;
+ check(!t.detour_human_&&held.linear.x<0&&held.linear.y<-.02&&held.linear.z==0&&
+       std::hypot(held.linear.x,held.linear.y)<=.15&&t.detour_request_.action==Request::TRACK,
+       "box-far-r2 nearby overshoot must command slow correction toward C under TRACK");
+ t.latest_odometry_.pose.pose.position=point(1.79,.86,3.14);tick(.045);
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(!t.detour_human_&&held.linear.x>0&&held.linear.y<0&&
+       t.detour_request_.request_id==correction_request,"C correction continues across the arrival plane");
+ t.latest_odometry_.pose.pose.position=point(box_far_c.x,box_far_c.y+.101,box_far_c.z);tick(.045);
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(held.linear.y<-.04&&t.detour_request_.request_id==correction_request,
+       "C correction must still close the remaining gap just outside the arrival band");
+ deliver(Result::CLEAR,2,{box_far_c},"/forward_detour",true,true,"ascent_departure_approach");
+ t.latest_odometry_.pose.pose.position=point(1.76,.8158,3.1626);tick(.045);
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_request_.action==Request::TRACK&&t.detour_have_result_&&
+       held.linear.x==0&&held.linear.y==0&&held.linear.z==0,
+       "entering the C band holds zero without replacing TRACK");
+ // A second simulation showed the aircraft can coast back out of the
+ // band after the first zero command. Use those stopped-position axes.
+ t.latest_odometry_.pose.pose.position=point(1.8421,.8367,3.1452);tick(.045);
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_request_.action==Request::TRACK&&!t.detour_human_&&held.linear.y<-.04,
+       "coasting out of the C band during braking must resume low-speed correction");
+ t.latest_odometry_.pose.pose.position=box_far_c;tick(.045);
+ held={};t.DetourControl(ros::Time(clock),&held);
+ for (int sample=0;sample<3;++sample) {
+   deliver(Result::CLEAR,2,{box_far_c},"/forward_detour",true,true,"ascent_departure_approach");
+   tick(.045);t.DetourControl(ros::Time(clock),&held);
+ }
+ check(!t.detour_stopping_&&t.detour_request_.action==Request::ASCEND&&
+       t.detour_request_.goals==std::vector<geometry_msgs::Point>{box_far_c,box_far_c}&&
+       t.detour_request_.not_before==ros::Time(clock)&&!t.detour_have_result_,
+       "corrected C requests new vertical clearance only after the measured stop");
+
+ box_far_setup();
+ t.latest_odometry_.pose.pose.position=point(box_far_c.x+.31,box_far_c.y,box_far_c.z);
+ tick(.035);held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
+       "leaving the nearby correction limit cancels an active C correction");
+ box_far_setup();
+ deliver(Result::BLOCKED,0,{},"/forward_detour",true,true,"ascent_departure_unavailable");
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
+       "an obstacle cancels a running C correction");
+ box_far_setup();tick(.23);
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
+       "an expired TRACK permit cancels a running C correction");
+ box_far_setup();t.latest_odometry_.header.frame_id="wrong";
+ held={};t.DetourControl(ros::Time(clock),&held);
+ check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
+       "invalid localization cancels a running C correction");
+ t.config_.xy_arrival_tolerance_m=saved_xy_arrival;
+ t.config_.z_arrival_tolerance_m=saved_z_arrival;
+ t.detour_ascent_xy_pause_distance_m_=saved_pause_distance;
+ t.config_.kp_xy=saved_xy_gain;
+ t.mission_waypoints_=saved_waypoints;
 
  begin_approach();
  deliver(Result::CLEAR,2,{point(1.6,0,5)},"/forward_detour",true,true,"ascent_departure_approach");
