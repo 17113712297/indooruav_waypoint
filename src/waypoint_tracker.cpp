@@ -695,6 +695,11 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
         DetourHumanPause("detour_odometry_duplicate_changed");
         return;
     }
+    // Old arrivals do not replace an accepted pose or advance the control tick counter.
+    if (ProductionStage() && state_==State::RUNNING &&
+        ClassifyDetourOdometry(*msg,received_at,received_at)==DetourOdometryHealth::Stale &&
+        !detour_near_rejections_.Contains(msg->header.stamp) &&
+        !detour_far_rejections_.Contains(msg->header.stamp)) return;
     memory_input_trusted_=trusted_event;
     if(!trusted_event){memory_initial_disabled_=true;memory_initial_pending_=false;}
     else {
@@ -719,7 +724,7 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
     if (detour_route) {
         const auto source_stamp = msg->header.stamp;
         const auto time_floor = detour_ros_time_high_;
-        const double max_age = std::min(config_.odometry_timeout_s, detour_source_age_);
+        const double max_age = std::min(kDetourOdometryTimeoutSeconds, detour_source_age_);
         const bool expired = source_stamp < time_floor &&
             (time_floor.toNSec() - source_stamp.toNSec()) * 1e-9 > max_age;
         detour_near_rejections_.Expire(time_floor, max_age);
@@ -1590,7 +1595,9 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
             } else {
                 const double odometry_age =
                     (now - latest_odometry_stamp_).toSec();
-                if (odometry_age > config_.odometry_timeout_s) {
+                // Original-route detour tracking has already checked its own
+                // odometry and the current detour permit in DetourControl.
+                if (!ProductionStage() && odometry_age > config_.odometry_timeout_s) {
                     ROS_WARN_THROTTLE(
                         1.0,
                         "[WaypointTracker] Odometry stale (age=%.3f s > %.3f s), "

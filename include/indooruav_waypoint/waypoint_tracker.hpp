@@ -247,8 +247,13 @@ private:
     bool DetourDepartureOnRoute(std::size_t segment, const geometry_msgs::Point& goal) const;
     bool DetourReturn();
     void RecordDetourPosition(const ros::Time& now, double minimum_distance = .03);
+    enum class DetourOdometryHealth { Invalid, Stale, Fresh };
+    static constexpr double kDetourOdometryTimeoutSeconds = .30;
+    DetourOdometryHealth ClassifyDetourOdometry(const nav_msgs::Odometry& sample,
+                                               const ros::Time& received,
+                                               const ros::Time& now) const;
     bool DetourOdometryIsValid(const ros::Time& now) const;
-    bool ValidateDetourOdometry(const ros::Time& now);
+    bool ValidateDetourOdometry(const ros::Time& now, bool control_tick = false);
     void FinishDetourReturn();
     bool AscentRejoinHeightAllowed(double height) const;
     void ClampProductionAscent(geometry_msgs::Twist* command);
@@ -293,6 +298,7 @@ private:
     bool detour_stopping_ = false, detour_return_collecting_ = false;
     ros::Time detour_source_high_;
     bool detour_odometry_rejected_ = false;
+    unsigned detour_odometry_stale_ticks_ = 0;
     // The input clock and source rejections survive cache and mission resets.
     ros::Time detour_ros_time_high_;
     struct DetourRejections {

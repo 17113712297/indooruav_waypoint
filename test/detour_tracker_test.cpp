@@ -183,8 +183,54 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    source_cmd={};check(t.DetourControl(ros::Time(clock),&source_cmd)&&t.detour_human_&&
      !t.detour_have_result_&&source_cmd.linear.x==0&&source_cmd.linear.z==0,reason);
  };
- setup();deliver(Result::CLEAR);t.latest_odometry_.header.stamp=ros::Time(clock-.3);
- source_fault("fresh receipt cannot launder stale original source stamp into TRACK clearance");
+ const auto control_without_pose=[&](double elapsed) {
+   clock+=elapsed;
+   ros::Time::setNow(ros::Time(clock));
+   t.RunControlStep(ros::Time(clock));
+ };
+ const auto expect_stale_track=[&]() {
+   check(!t.detour_human_&&t.detour_have_result_&&t.last_control_time_==ros::Time(clock),
+         "stale TRACK may continue only within the grace and with its existing permit");
+ };
+ setup();deliver(Result::CLEAR);
+ t.phase_=Tracker::Phase::PHASE_MOVE;
+ t.last_control_time_=ros::Time(clock-.02);
+ t.latest_odometry_stamp_=t.latest_odometry_.header.stamp=ros::Time(clock)-ros::Duration(.30);
+ control_without_pose(0);expect_stale_track();
+ for(int cycle=0;cycle<4;++cycle) {
+   control_without_pose(.02);expect_stale_track();
+   check(t.xy_vx_limiter_.GetVelocity()>0,"valid TRACK permit keeps horizontal motion on the four stale ticks");
+ }
+ auto late=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+ late->header.stamp+=ros::Duration(.005);
+ const auto retained_stamp=t.latest_odometry_.header.stamp;
+ t.IngestOdometryLocked(late,false,"",{});
+ check(!t.detour_human_&&t.latest_odometry_.header.stamp==retained_stamp,
+       "a late incoming pose neither pauses nor replaces the last accepted pose");
+ control_without_pose(.02);
+ check(t.detour_human_&&!t.detour_have_result_&&t.last_control_time_.isZero(),
+       "the fifth consecutive stale control tick revokes the permit and stops");
+
+ setup();deliver(Result::CLEAR);
+ t.latest_odometry_.header.stamp=ros::Time(clock-.31);
+ for(int cycle=0;cycle<4;++cycle) {
+   control_without_pose(.01);expect_stale_track();
+ }
+ auto recovered=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
+ recovered->header.stamp=ros::Time(clock);
+ t.IngestOdometryLocked(recovered,false,"",{});
+ // Start a second timeout without rolling the accepted source clock backward.
+ clock+=.32;ros::Time::setNow(ros::Time(clock));
+ send_clock_result(clock,clock-.005,clock+.20,t.task_id_,"/forward_detour",Result::CLEAR);
+ for(int cycle=0;cycle<4;++cycle) {
+   control_without_pose(.01);expect_stale_track();
+ }
+
+ setup();deliver(Result::CLEAR);
+ t.latest_odometry_stamp_=t.latest_odometry_.header.stamp=ros::Time(clock-.31);
+ t.detour_result_.valid_until=ros::Time(clock);
+ source_fault("an expired detour permit still stops on the first stale tick");
+
  setup();deliver(Result::CLEAR);t.latest_odometry_.header.stamp=ros::Time(clock+.01);
  source_fault("future original source stamp revokes TRACK clearance");
  setup();deliver(Result::CLEAR);t.latest_odometry_.header.frame_id="other";
@@ -381,7 +427,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(t.detour_odometry_rejected_,"overflow cannot discard protection against replay");
  inject(burst_start+.13,burst_start+.13,.29);
  check(!t.detour_odometry_rejected_,"a genuinely newer qualified sample can recover after overflow");
- inject(burst_start+.4,burst_start+.4,.29);
+ inject(burst_start+.45,burst_start+.45,.29);
  check(t.detour_near_rejections_.ranges.empty(),"overflow guard retires after its newest stamp expires");
  auto far_future=boost::make_shared<nav_msgs::Odometry>(t.latest_odometry_);
  far_future->header.stamp=ros::Time(std::numeric_limits<std::uint32_t>::max(),0);
@@ -412,17 +458,17 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  setup();
  const double far_burst_start=clock;
  inject(far_burst_start,max_source_second,77);
- for(unsigned i=0;i<64;++i)inject(far_burst_start,far_burst_start+.210+.001*i,42);
+ for(unsigned i=0;i<64;++i)inject(far_burst_start,far_burst_start+.310+.001*i,42);
  t.EnterPausedLocked();
  inject(far_burst_start+.15,far_burst_start+.15,.29);
  check(!t.detour_odometry_rejected_,"far burst leaves earlier qualified input usable");
  for(unsigned i=0;i<64;++i){
-   inject(far_burst_start+.274,far_burst_start+.210+.001*i,42);
+   inject(far_burst_start+.374,far_burst_start+.310+.001*i,42);
    check(t.detour_odometry_rejected_,"still-fresh far burst replay is rejected");
  }
  check(t.detour_far_rejections_.Contains(ros::Time(max_source_second,0)),
        "far burst compaction retains the distant rejected stamp");
- for(double elapsed : {.300,1.,10.}){
+ for(double elapsed : {.400,1.,10.}){
    inject(far_burst_start+elapsed,far_burst_start+elapsed,.29);
    check(t.DetourOdometryIsValid(ros::Time(clock)),
          "far burst compaction must not reject qualified odometry in the gap before the outlier");
@@ -430,7 +476,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
          "qualified odometry after far burst does not resume flight or grant clearance");
  }
 
- check(!t.detour_far_rejections_.Contains(ros::Time(far_burst_start+.273))&&
+ check(!t.detour_far_rejections_.Contains(ros::Time(far_burst_start+.373))&&
        t.detour_far_rejections_.Contains(ros::Time(max_source_second,0)),
        "expired far burst ranges retire independently of the distant rejected stamp");
 
@@ -441,7 +487,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  inject(rewind_start,rewind_start+.05,42);
  inject(rewind_start+.02,rewind_start+.02,.25);
  t.EnterPausedLocked();
- inject(rewind_start+.3,rewind_start+.01,77);
+ inject(rewind_start+.4,rewind_start+.01,77);
  check(t.detour_near_rejections_.ranges.empty(),"forward ROS time expires the rejected stamp");
  inject(rewind_start+.06,rewind_start+.05,42);
  const bool rolled_back_replay_rejected=t.detour_odometry_rejected_;
@@ -455,7 +501,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "operator Continue cannot resume while the detour input clock is rolled back");
  // If the old code accepted Return, pause it to inspect the subsequently frozen tail.
  if(t.state_!=Tracker::State::PAUSED)t.EnterPausedLocked();
- inject(rewind_start+.34,rewind_start+.34,.29);
+ inject(rewind_start+.44,rewind_start+.44,.29);
  check(t.DetourReturn(),"qualified pose after clock recovery can initiate retreat verification");
  deliver(Result::CLEAR);
  check(rolled_back_replay_rejected&&remained_paused&&t.detour_request_.goals.size()==3&&
@@ -853,8 +899,11 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(zero_xyz(command_at(clock))&&t.detour_human_&&!t.detour_have_result_,
        "clearance and fresh localization are insufficient when MAVROS speed is missing");
  const double stale_from=stop_before_permit();
- check(zero_xyz(command_at(stale_from+.21))&&t.detour_human_&&!t.detour_have_result_,
-       "expired position data still pauses even without a terrain permit");
+ for(int cycle=0;cycle<4;++cycle)
+   check(zero_xyz(command_at(stale_from+.31+.03*cycle))&&!t.detour_human_&&!t.detour_have_result_,
+         "stale localization cannot start motion without a terrain permit during grace");
+ check(zero_xyz(command_at(stale_from+.43))&&t.detour_human_&&!t.detour_have_result_,
+       "five stale control ticks still pause without a terrain permit");
 
  const double speed_stale_from=stop_before_permit();
  ascent_sample(speed_stale_from+.06,speed_stale_from+.06,4);

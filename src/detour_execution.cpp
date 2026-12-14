@@ -13,6 +13,7 @@ using Result = indooruav_avoidance::DetourResult;
 // Fixed command cap for the isolated simulator run.
 constexpr double kAscentCommandLimitMps = .30;
 constexpr double kDepartureCorrectionMaxSpeedMps = .15;
+constexpr unsigned kDetourOdometryStaleLimit = 5;
 template<class Point> bool FinitePoint(const Point& p) {
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
 }
@@ -134,6 +135,7 @@ void WaypointTracker::ResetDetour() {
     detour_pending_=detour_have_result_=detour_human_=detour_return_=false;
     detour_branch_=detour_rejoined_=detour_stopping_=detour_return_collecting_=false;
     detour_stop_samples_=0;detour_stop_stamp_=ros::Time();detour_source_high_=ros::Time();
+    detour_odometry_stale_ticks_=0;
     detour_request_={};detour_result_={};detour_lift_complete_=false;
     detour_departure_selected_=detour_departure_correcting_=detour_departure_settling_=false;
     deferred_detour_result_.reset();
@@ -623,32 +625,50 @@ void WaypointTracker::LimitDetourVelocity(geometry_msgs::Twist* command) {
     }
 }
 
-bool WaypointTracker::DetourOdometryIsValid(const ros::Time& now) const {
-    const auto& sample=latest_odometry_;
+WaypointTracker::DetourOdometryHealth WaypointTracker::ClassifyDetourOdometry(
+    const nav_msgs::Odometry& sample, const ros::Time& received, const ros::Time& now) const {
     const auto stamp=sample.header.stamp;
     const auto& q=sample.pose.pose.orientation;
     const double norm=std::hypot(std::hypot(q.x,q.y),std::hypot(q.z,q.w));
-    return has_odometry_ && !detour_odometry_rejected_ && !stamp.isZero() &&
-        now >= detour_ros_time_high_ && now >= latest_odometry_stamp_ &&
-        stamp <= latest_odometry_stamp_ &&
-        (now.toNSec()-stamp.toNSec()) * 1e-9 <= std::min(config_.odometry_timeout_s,detour_source_age_) &&
-        (now.toNSec()-latest_odometry_stamp_.toNSec()) * 1e-9 <= config_.odometry_timeout_s &&
-        (detour_source_high_.isZero() || stamp >= detour_source_high_) &&
-        !detour_map_frame_.empty() && !detour_body_frame_.empty() &&
-        sample.header.frame_id == detour_map_frame_ && sample.child_frame_id == detour_body_frame_ &&
-        FinitePoint(sample.pose.pose.position) && std::isfinite(norm) && std::abs(norm-1.) <= .01;
+    if (stamp.isZero() || now<detour_ros_time_high_ || now<received || stamp>received ||
+        (!detour_source_high_.isZero() && stamp<detour_source_high_) ||
+        detour_map_frame_.empty() || detour_body_frame_.empty() ||
+        sample.header.frame_id!=detour_map_frame_ || sample.child_frame_id!=detour_body_frame_ ||
+        !FinitePoint(sample.pose.pose.position) || !std::isfinite(norm) || std::abs(norm-1.)>.01)
+        return DetourOdometryHealth::Invalid;
+    const auto source_timeout=std::min(kDetourOdometryTimeoutSeconds,detour_source_age_);
+    if (now.toNSec()-stamp.toNSec()>source_timeout*1e9 ||
+        now.toNSec()-received.toNSec()>kDetourOdometryTimeoutSeconds*1e9)
+        return DetourOdometryHealth::Stale;
+    return DetourOdometryHealth::Fresh;
 }
-bool WaypointTracker::ValidateDetourOdometry(const ros::Time& now) {
+
+bool WaypointTracker::DetourOdometryIsValid(const ros::Time& now) const {
+    return has_odometry_ && !detour_odometry_rejected_ &&
+        ClassifyDetourOdometry(latest_odometry_,latest_odometry_stamp_,now)==DetourOdometryHealth::Fresh;
+}
+
+bool WaypointTracker::ValidateDetourOdometry(const ros::Time& now, bool control_tick) {
     if (now < detour_ros_time_high_) {
         detour_odometry_rejected_ = true;
         DetourHumanPause("detour_odometry_clock_rollback");return false;
     }
     detour_ros_time_high_ = now;
-    if (!DetourOdometryIsValid(now)) {
-        DetourHumanPause("detour_odometry_invalid");return false;
+    const auto health=has_odometry_ && !detour_odometry_rejected_ ?
+        ClassifyDetourOdometry(latest_odometry_,latest_odometry_stamp_,now) : DetourOdometryHealth::Invalid;
+    if (health==DetourOdometryHealth::Fresh) {
+        detour_odometry_stale_ticks_=0;
+        detour_source_high_=latest_odometry_.header.stamp;
+        return true;
     }
-    detour_source_high_=latest_odometry_.header.stamp;
-    return true;
+    if (health==DetourOdometryHealth::Stale && control_tick && state_==State::RUNNING && !detour_human_) {
+        if (++detour_odometry_stale_ticks_<kDetourOdometryStaleLimit) return true;
+        ROS_WARN("[WaypointTracker] Detour odometry stale for %u control ticks (source age %.3f s, receipt age %.3f s)",
+                 detour_odometry_stale_ticks_,(now-latest_odometry_.header.stamp).toSec(),
+                 (now-latest_odometry_stamp_).toSec());
+    }
+    DetourHumanPause(health==DetourOdometryHealth::Stale ? "detour_odometry_stale" : "detour_odometry_invalid");
+    return false;
 }
 void WaypointTracker::AcceptReadyAscentVelocity(const ros::Time& now) {
     if (!detour_ascent_future_velocity_.stamp.isZero()&&detour_ascent_future_velocity_.stamp<=now) {
@@ -763,9 +783,10 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
 }
 
 bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* command) {
-    if (!ProductionStage()) return false;
-    if (state_!=State::RUNNING && state_!=State::PAUSED) return false;
-    if (!ValidateDetourOdometry(now)) return true;
+    const bool in_detour_stage=ProductionStage();
+    if (!in_detour_stage || state_!=State::RUNNING) detour_odometry_stale_ticks_=0;
+    if (!in_detour_stage || (state_!=State::RUNNING && state_!=State::PAUSED)) return false;
+    if (!ValidateDetourOdometry(now,true)) return true;
     if (detour_branch_ && (!detour_return_ || detour_return_collecting_)) RecordDetourPosition(now);
     if (state_==State::PAUSED) return false;
     if (detour_human_) {PublishDetourStatus("awaiting_operator");return true;}
