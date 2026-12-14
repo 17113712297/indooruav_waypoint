@@ -231,6 +231,27 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  t.detour_result_.valid_until=ros::Time(clock);
  source_fault("an expired detour permit still stops on the first stale tick");
 
+ const std::string stale_pause_param=
+     "/indooruav_waypoint/waypoint_tracker/parameters/detour_pause_on_stale_odometry";
+ ros::param::set(stale_pause_param,false);
+ t.LoadParameters(t.pnh_);
+ setup();deliver(Result::CLEAR);
+ t.phase_=Tracker::Phase::PHASE_MOVE;
+ t.last_control_time_=ros::Time(clock-.02);
+ t.latest_odometry_stamp_=t.latest_odometry_.header.stamp=ros::Time(clock-.31);
+ for(int cycle=0;cycle<7;++cycle) {
+   control_without_pose(.02);expect_stale_track();
+   check(t.xy_vx_limiter_.GetVelocity()>0,"disabled stale pause preserves motion under a valid TRACK permit");
+ }
+ t.detour_result_.valid_until=ros::Time(clock);
+ source_fault("disabled stale pause cannot extend a detour permit");
+ setup();deliver(Result::CLEAR);
+ t.latest_odometry_stamp_=t.latest_odometry_.header.stamp=ros::Time(clock-.31);
+ t.latest_odometry_.header.frame_id="other";
+ source_fault("disabled stale pause still rejects an invalid pose immediately");
+ ros::param::del(stale_pause_param);
+ t.LoadParameters(t.pnh_);
+
  setup();deliver(Result::CLEAR);t.latest_odometry_.header.stamp=ros::Time(clock+.01);
  source_fault("future original source stamp revokes TRACK clearance");
  setup();deliver(Result::CLEAR);t.latest_odometry_.header.frame_id="other";

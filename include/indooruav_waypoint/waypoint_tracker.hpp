@@ -129,6 +129,7 @@ private:
         // parameters
         double control_rate_hz = 30.0;
         double odometry_timeout_s = 0.2;
+        bool detour_pause_on_stale_odometry = true;
         bool autostart = false;
 
         // 巡航速度（内部统一 SI）

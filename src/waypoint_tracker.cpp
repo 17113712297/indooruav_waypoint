@@ -214,6 +214,8 @@ void WaypointTracker::LoadParameters(ros::NodeHandle& pnh) {
                       config_.control_rate_hz, 30.0);
     nh_.param<double>(p + "parameters/odometry_timeout_s",
                       config_.odometry_timeout_s, 0.2);
+    nh_.param<bool>(p + "parameters/detour_pause_on_stale_odometry",
+                    config_.detour_pause_on_stale_odometry, true);
     nh_.param<bool>(p + "parameters/autostart",
                     config_.autostart, false);
 

@@ -62,6 +62,8 @@ void WaypointTracker::SetupDetour() {
     nh_.param("/forward_detour/sim_ascent_xy_correction",detour_ascent_xy_correction_enabled_,false);
     if (motion_output_) detour_enabled_=false; // The injected executor retains its own authority.
     if (!detour_enabled_) return;
+    ROS_INFO_STREAM("detour_pause_on_stale_odometry="
+                    << (config_.detour_pause_on_stale_odometry ? "true" : "false"));
     config_.publish_memory_route=true;
     nh_.param("/forward_obstacle_pause/map_frame",detour_map_frame_,std::string("map"));
     nh_.param("/forward_obstacle_pause/expected_route_reference_frame",detour_body_frame_,std::string(""));
@@ -662,7 +664,8 @@ bool WaypointTracker::ValidateDetourOdometry(const ros::Time& now, bool control_
         return true;
     }
     if (health==DetourOdometryHealth::Stale && control_tick && state_==State::RUNNING && !detour_human_) {
-        if (++detour_odometry_stale_ticks_<kDetourOdometryStaleLimit) return true;
+        if (!config_.detour_pause_on_stale_odometry ||
+            ++detour_odometry_stale_ticks_<kDetourOdometryStaleLimit) return true;
         ROS_WARN("[WaypointTracker] Detour odometry stale for %u control ticks (source age %.3f s, receipt age %.3f s)",
                  detour_odometry_stale_ticks_,(now-latest_odometry_.header.stamp).toSec(),
                  (now-latest_odometry_stamp_).toSec());

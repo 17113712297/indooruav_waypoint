@@ -60,6 +60,9 @@ indooruav_waypoint:
       control_rate_hz: 30.0
       # 实时里程计超时阈值，超过则发送一次零速指令并将限幅器清零
       odometry_timeout_s: 0.2
+      # 是否启用绕行飞行中的里程计超时暂停。开启时超过 0.3 秒且连续 5 个控制周期超时才悬停。
+      # 关闭后仍须持有有效的避障许可，许可失效和异常位姿仍会立即触发保护。
+      detour_pause_on_stale_odometry: false
       # Init-only odometry/cloud sample-time span. Whole milliseconds 1..200.
       # Missing keeps the legacy 100 ms default; invalid values reject startup.
       # This does not extend source age, receipt age, or Guard pose tolerances.
