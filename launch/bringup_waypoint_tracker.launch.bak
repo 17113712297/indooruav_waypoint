@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    启动 waypoint_tracker_node：加载航点 YAML，订阅实时里程计，发布速度指令到 indooruav_controller/waypoint_tracker/cmd_vel。
+
+    config.yaml 的内容会以嵌套结构整体加载到全局参数服务器：
+      /indooruav_waypoint/waypoint_tracker/topics/current_odometry
+      /indooruav_waypoint/waypoint_tracker/parameters/xy_speed_mps
+      ...
+    节点内部用绝对路径读取这些参数。
+  -->
+
+  <arg name="config_file"
+       default="$(find indooruav_waypoint)/config/config.yaml"/>
+
+  <rosparam command="load" file="$(arg config_file)"/>
+  <arg name="http_patrol" default="false"/>
+  <arg name="forward_obstacle_pause_config" default=""/>
+  <arg name="forward_pause_cloud_frame" default=""/>
+  <arg name="forward_detour_enabled" default="false"/>
+  <arg name="forward_pause_source_ros_clock" default="false"/>
+  <!-- Always reset this launch-owned switch: ROS parameters outlive roslaunch. -->
+  <param name="/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled"
+         value="$(eval arg('forward_obstacle_pause_config') != '')" type="bool"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/forward_detour_enabled"
+         value="$(eval arg('forward_detour_enabled') and arg('forward_obstacle_pause_config') != '')" type="bool"/>
+  <group if="$(eval arg('forward_obstacle_pause_config') != '')">
+    <include if="$(arg http_patrol)" file="$(find indooruav_avoidance)/launch/livox_observation.launch">
+      <arg name="expected_sensor_frame" value="$(arg forward_pause_cloud_frame)"/>
+      <arg name="source_ros_clock" value="$(arg forward_pause_source_ros_clock)"/>
+      <arg name="required" value="false"/>
+    </include>
+    <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true"/>
+    <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
+      <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
+      <arg name="detour_enabled" value="$(arg forward_detour_enabled)"/>
+      <arg name="required" value="$(eval not arg('http_patrol'))"/>
+    </include>
+  </group>
+
+  <node pkg="indooruav_waypoint"
+        type="waypoint_tracker_node"
+        name="waypoint_tracker_node"
+        output="screen"
+        respawn="false"
+        required="$(arg http_patrol)"/>
+</launch>

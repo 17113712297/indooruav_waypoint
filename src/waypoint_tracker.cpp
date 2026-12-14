@@ -1930,7 +1930,8 @@ void WaypointTracker::PublishStatus() {
         std::lock_guard<std::mutex> lock(mutex_);
         state_name = StateName();
         index = current_index_;
-        const auto& route = ActiveRoute();
+        // Preflight reads the loaded route before Start prepares a task route.
+        const auto& route = state_ == State::IDLE ? waypoints_ : ActiveRoute();
         total = route.size();
         stop_total = std::count_if(route.begin(), route.end(), [](const Waypoint& point) {
             return point.stop;

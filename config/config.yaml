@@ -7,6 +7,7 @@ indooruav_waypoint:
   # 航点跟踪器：waypoint_tracker_node
   # ============================================================
   waypoint_tracker:
+    forward_detour_enabled: true 
     # 遥控器在起飞前覆盖；未收到配置时按航点角度执行。
     global_pitch_override: false
     global_pitch_deg: -45.0

@@ -23,8 +23,9 @@
   <!-- Always reset this launch-owned switch: ROS parameters outlive roslaunch. -->
   <param name="/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled"
          value="$(eval arg('forward_obstacle_pause_config') != '')" type="bool"/>
+  <!-- 绕行开关只由参数决定；避障节点是否存在由调用方负责（core.launch 里另起）。 -->
   <param name="/indooruav_waypoint/waypoint_tracker/forward_detour_enabled"
-         value="$(eval arg('forward_detour_enabled') and arg('forward_obstacle_pause_config') != '')" type="bool"/>
+         value="$(eval arg('forward_detour_enabled'))" type="bool"/>
   <param name="/indooruav_waypoint/waypoint_tracker/detour_scan_ascent"
          value="$(arg detour_scan_ascent)" type="bool"/>
   <group if="$(eval arg('forward_obstacle_pause_config') != '')">
