@@ -49,6 +49,7 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  unsigned checks=1;
  const auto check=[&](bool value,const char* reason){++checks;ck(value,reason);};
  double clock=100;
+ const auto base=clock;
  const auto tick=[&](double dt){clock+=dt;ros::Time::setNow(ros::Time(clock));t.latest_odometry_stamp_=ros::Time(clock);t.latest_odometry_.header.stamp=ros::Time(clock);};
  tick(0);
  const auto setup=[&](){
@@ -167,11 +168,38 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(!t.DetourControl(ros::Time(clock),&clock_cmd)&&!t.detour_human_,"fresh TRACK returns after catch-up");
  setup();tick(.02);clock_reply(.05);
  check(t.detour_human_&&!t.detour_have_result_,"far future TRACK must still be rejected");
- setup();tick(.02);clock_reply(.003);t.deferred_detour_deadline_=ros::SteadyTime::now();
+ clock=base+.40;ros::Time::setNow(ros::Time(clock));setup();tick(.02);clock_reply(.003);
+ clock=base+.42;ros::Time::setNow(ros::Time(clock));t.deferred_detour_deadline_=ros::SteadyTime::now();
  check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_human_&&!t.detour_have_result_,
        "no catch-up before steady deadline holds and reports human pause");
- setup();tick(.02);
- send_clock_result(clock+.003,clock-.005,clock+.20,t.task_id_,"/forward_detour",Result::BLOCKED);
+ clock=base+.60;ros::Time::setNow(ros::Time(clock));setup();tick(.02);clock_reply(.003);
+ clock=base+.62;ros::Time::setNow(ros::Time(clock));t.deferred_detour_deadline_=ros::SteadyTime::now();
+ clock=base+.624;ros::Time::setNow(ros::Time(clock));
+ check(!t.DetourControl(ros::Time(clock),&clock_cmd)&&!t.detour_human_&&t.detour_have_result_,
+       "catch-up before the steady deadline check applies the queued result without a human pause");
+ clock=base+.80;ros::Time::setNow(ros::Time(clock));setup();tick(.02);clock_reply(.003,.30);
+ clock=base+.82;ros::Time::setNow(ros::Time(clock));
+ const auto queued_expiry=t.deferred_detour_result_?t.deferred_detour_result_->valid_until:ros::Time{};
+ t.deferred_detour_deadline_=ros::SteadyTime::now();
+ clock=base+.824;ros::Time::setNow(ros::Time(clock));
+ check(!t.detour_human_&&t.deferred_detour_result_&&
+       queued_expiry==t.deferred_detour_result_->valid_until&&queued_expiry>ros::Time(base+.84),
+       "a queued permit keeps its publication expiry while the ROS clock is behind");
+ clock=base+1.00;ros::Time::setNow(ros::Time(clock));setup();tick(.02);clock_reply(.003);
+ clock=base+1.02;ros::Time::setNow(ros::Time(clock));t.deferred_detour_deadline_=ros::SteadyTime::now();
+ send_clock_result(clock+.004,clock-.005,clock+.12,t.task_id_,"/forward_detour",Result::CLEAR);
+ check(t.detour_human_&&!t.deferred_detour_result_,
+       "a result still ahead of ROS time past the steady deadline remains a catch-up timeout");
+ clock=base+1.20;ros::Time::setNow(ros::Time(clock));setup();tick(.02);clock_reply(.003);
+ clock=base+1.222;ros::Time::setNow(ros::Time(clock));
+ send_clock_result(clock+.003,clock-.005,base+1.2169,t.task_id_,"/forward_detour",Result::CLEAR);
+ t.deferred_detour_deadline_=ros::SteadyTime::now();
+ clock=base+1.2231;ros::Time::setNow(ros::Time(clock));
+ check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_human_&&!t.detour_have_result_&&
+       clock_cmd.linear.x==0&&clock_cmd.linear.y==0&&clock_cmd.linear.z==0,
+       "a queued permit that expired before catch-up holds zero and pauses");
+ std::cout<<"PASS catch-up decided before the steady catch-up deadline\n";
+ setup();tick(.02); send_clock_result(clock+.003,clock-.005,clock+.20,t.task_id_,"/forward_detour",Result::BLOCKED);
  tick(.004);
  check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_request_.action==Request::PLAN&&
        !t.detour_have_result_,"held obstacle result still starts PLAN after catch-up");

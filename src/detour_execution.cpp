@@ -408,7 +408,7 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
         if (positive&&clock_wait_eligible&&r.valid_until>pending.valid_until&&
             r.status==pending.status&&r.header==pending.header&&r.source_stamp==pending.source_stamp&&
             r.rejoin_offset==pending.rejoin_offset&&r.reason==pending.reason&&r.goals==pending.goals) {
-            if (ros::SteadyTime::now()>=deferred_detour_deadline_) {
+            if (r.header.stamp>now && ros::SteadyTime::now()>=deferred_detour_deadline_) {
                 DetourHumanPause("sim_clock_catchup_timeout");return;
             }
             deferred_detour_result_=response;
@@ -421,7 +421,7 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
                 r.reason==pending.reason)
                 return; // Same evidence, no lease renewal.
             if (clock_wait_eligible&&r.header.stamp>pending.header.stamp&&r.source_stamp>pending.source_stamp) {
-                if (ros::SteadyTime::now()>=deferred_detour_deadline_) {
+                if (r.header.stamp>now && ros::SteadyTime::now()>=deferred_detour_deadline_) {
                     DetourHumanPause("sim_clock_catchup_timeout");return;
                 }
                 deferred_detour_result_=response;
@@ -856,11 +856,14 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         }
     }
     if (deferred_detour_result_) {
-        if (ros::SteadyTime::now()>=deferred_detour_deadline_) {
+        // Catch-up decides before the steady deadline: once ROS time covers the
+        // queued stamp the result goes through the ordinary validity checks. Only a
+        // wait that is still owed when the deadline passes is a catch-up timeout.
+        if (now<deferred_detour_result_->header.stamp) {
+            if (ros::SteadyTime::now()<deferred_detour_deadline_) return true;
             DetourHumanPause("sim_clock_catchup_timeout");
             return true;
         }
-        if (now<deferred_detour_result_->header.stamp) return true;
         auto response=std::move(deferred_detour_result_);
         const auto request_id=detour_request_.request_id;
         ApplyDetourResultLocked(*response,now);
