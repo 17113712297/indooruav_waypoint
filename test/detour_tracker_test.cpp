@@ -838,6 +838,48 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(stream.linear.x>0&&stream.linear.z==0,
        "certified post-stop crossing emits level horizontal motion only");
 
+ // Continuous detour tolerances must not change ordinary arrival or legacy lift checks.
+ {
+   const auto arrival=t.config_.xy_arrival_tolerance_m;
+   const std::string xy="/forward_detour/detour_ascent_xy_tolerance_m";
+   const std::string drop="/forward_detour/detour_lift_drop_tolerance_m";
+   ros::param::set("/indooruav_waypoint/waypoint_tracker/detour_scan_ascent",true);
+   const auto check_limits=[&](double drift,double loss) {
+     t.SetupDetour();
+     begin_continuous(4);
+     check(t.detour_request_.ascent_xy_tolerance==drift&&t.config_.xy_arrival_tolerance_m==arrival,
+           "ascent request carries its own drift limit without changing route arrival");
+     deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
+     mavros_odometry(0);
+     t.latest_odometry_.pose.pose.position.x=drift;
+     tick(.035);t.DetourControl(ros::Time(clock),&stream);
+     check(!t.detour_human_,"drift at the detour limit is accepted");
+     t.latest_odometry_.pose.pose.position.x+=.001;
+     tick(.035);t.DetourControl(ros::Time(clock),&stream);
+     check(t.detour_human_&&stream.linear.z==0,"drift beyond the detour limit stops ascent");
+     begin_continuous(4);
+     deliver(Result::PLAN_READY,1,{point(2,0,4)});
+     deliver(Result::PLAN_READY,1,{point(2,0,4)});
+     check(t.detour_level_ascent_&&t.detour_stopping_,"level crossing awaits recheck");
+     t.latest_odometry_.pose.pose.position.z=4-loss;
+     tick(.035);stream={};t.DetourControl(ros::Time(clock),&stream);
+     check(!t.detour_human_&&stream.linear.x==0,"permitted drop still requires a new horizontal proof");
+     t.latest_odometry_.pose.pose.position.z-=.001;
+     tick(.035);t.DetourControl(ros::Time(clock),&stream);
+     check(t.detour_human_&&stream.linear.x==0,"drop beyond configured tolerance stops crossing");
+   };
+   check_limits(.10,.10);
+   ros::param::set(xy,.07);ros::param::set(drop,.04);
+   check_limits(.07,.04);
+   for (const auto& key:{xy,drop}) {
+     ros::param::set(key,-.01);
+     bool rejected=false;
+     try {t.SetupDetour();} catch (const std::runtime_error&) {rejected=true;}
+     check(rejected,"negative detour tolerance is rejected");
+     ros::param::del(key);
+   }
+   t.SetupDetour();
+ }
  // Keep source times distinct from callback receipt and control time, as in SITL.
  const auto ascent_sample=[&](double at,double source,double z) {
    clock=at;ros::Time::setNow(ros::Time(clock));

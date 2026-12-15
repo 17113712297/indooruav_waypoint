@@ -90,6 +90,18 @@ void WaypointTracker::SetupDetour() {
     detour_ascent_stop_.acceleration=config_.z_limits.a_max;
     const bool scan_ascent=detour_scan_ascent_enabled_&&detour_stages_[0];
     if (scan_ascent) {
+        const auto tolerance=[&](const std::string& name,bool allow_zero) {
+            const auto key="/forward_detour/"+name;
+            double value=.10;
+            if ((nh_.hasParam(key)&&!nh_.getParam(key,value))||!std::isfinite(value)||
+                value<0||(!allow_zero&&value==0))
+                throw std::runtime_error("invalid_"+name);
+            return value;
+        };
+        detour_ascent_xy_tolerance_m_=tolerance("detour_ascent_xy_tolerance_m",false);
+        detour_lift_drop_tolerance_m_=tolerance("detour_lift_drop_tolerance_m",true);
+        ROS_INFO_STREAM("DETOUR_ASCENT_LIMITS xy_tolerance_m="<<detour_ascent_xy_tolerance_m_
+            <<" lift_drop_tolerance_m="<<detour_lift_drop_tolerance_m_);
         nh_.param("/forward_detour/ascent_xy_pause_distance_m",detour_ascent_xy_pause_distance_m_,
             indooruav_avoidance::spatial::kDefaultAscentXYPauseDistanceM);
     }
@@ -186,7 +198,8 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     request.ascent_cap=detour_cap_;
     if (detour_scan_ascent_enabled_ && request.stage==1 &&
         (action==Request::TRACK || action==Request::ASCEND))
-        request.ascent_xy_tolerance=config_.xy_arrival_tolerance_m;
+        request.ascent_xy_tolerance=action==Request::ASCEND&&!detour_ascent_xy_correction_enabled_
+            ? detour_ascent_xy_tolerance_m_ : config_.xy_arrival_tolerance_m;
     if (action==Request::ASCEND) {
         request.handoff=ascent_handoff;
         request.goals={detour_entry_};
@@ -779,7 +792,7 @@ void WaypointTracker::ControlContinuousAscent(const ros::Time& now, geometry_msg
     const auto& scan=detour_result_.goals.front();
     const double dx=detour_entry_.x-pose.x,dy=detour_entry_.y-pose.y;
     const double error=std::hypot(dx,dy);
-    if (!detour_ascent_xy_correction_enabled_&&error>config_.xy_arrival_tolerance_m) {
+    if (!detour_ascent_xy_correction_enabled_&&error>detour_request_.ascent_xy_tolerance) {
         DetourHumanPause("ascent_vertical_pose_invalid");return;
     }
     AcceptReadyAscentVelocity(now);
@@ -852,11 +865,12 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         detour_request_.stage!=static_cast<std::uint8_t>(cruise_progress_.stage())) {
         RequestDetour(Request::TRACK);return true;
     }
-    // A clearance for lateral travel was certified at the completed lift height.
-    // A subsequent sink invalidates that corridor, including during stop/scan wait.
+    // Continuous level crossings are rechecked at the measured height.
+    // Legacy lift plans still require their certified floor.
+    const double allowed_drop=detour_level_ascent_ ? detour_lift_drop_tolerance_m_ : 1e-6;
     if (detour_branch_ && !detour_return_ && detour_lift_complete_ &&
         cruise_progress_.stage()==RouteStage::Ascent &&
-        latest_odometry_.pose.pose.position.z<detour_lift_z_-1e-6) {
+        latest_odometry_.pose.pose.position.z<detour_lift_z_-allowed_drop) {
         DetourHumanPause("detour_lift_height_lost");return true;
     }
     if (detour_ascent_xy_correction_enabled_&&!detour_stopping_&&detour_request_.action==Request::ASCEND) {
