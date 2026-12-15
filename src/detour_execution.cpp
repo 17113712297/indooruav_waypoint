@@ -455,7 +455,13 @@ bool WaypointTracker::AscentClearanceShapeIsValid(const Result& r) const {
 
 void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& now) {
     const auto& q=detour_request_;
-    if (r.header.stamp.isZero()||r.header.stamp>now||r.source_stamp<=q.not_before||
+    // A source scan delivered a fraction of a frame before not_before is still a
+    // usable observation; one lidar frame spans ~100 ms, so a strict comparison
+    // would wait for a stamp the next burst may already have passed. Only reject a
+    // source older than one frame, matching the spatial gate.
+    const double not_before_slack = 0.12;
+    if (r.header.stamp.isZero()||r.header.stamp>now||
+        (r.source_stamp + ros::Duration(not_before_slack) < q.not_before)||
         r.source_stamp>r.header.stamp||r.valid_until<=now||
         (now-r.source_stamp).toSec()>detour_source_age_ ||
         (now-r.header.stamp).toSec()>detour_source_age_ ||
