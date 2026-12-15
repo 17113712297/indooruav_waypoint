@@ -242,17 +242,22 @@ private:
     void DetourResult(const ros::MessageEvent<indooruav_avoidance::DetourResult const>& event);
     void ApplyDetourResultLocked(const indooruav_avoidance::DetourResult& result, const ros::Time& now);
     bool AscentClearanceShapeIsValid(const indooruav_avoidance::DetourResult& result) const;
-    void DetourHumanPause(const char* reason);
+    void DetourHumanPause(const char* reason, const char* detail=nullptr,
+                          const indooruav_avoidance::DetourResult* incoming=nullptr);
     void PublishDetourStatus(const char* reason);
     bool DetourControl(const ros::Time& now, geometry_msgs::Twist* command);
     bool DetourDepartureOnRoute(std::size_t segment, const geometry_msgs::Point& goal) const;
     bool DetourReturn();
     void RecordDetourPosition(const ros::Time& now, double minimum_distance = .03);
     enum class DetourOdometryHealth { Invalid, Stale, Fresh };
+    struct DetourOdometryCheck {
+        DetourOdometryHealth health;
+        const char* detail;
+    };
     static constexpr double kDetourOdometryTimeoutSeconds = .30;
-    DetourOdometryHealth ClassifyDetourOdometry(const nav_msgs::Odometry& sample,
-                                               const ros::Time& received,
-                                               const ros::Time& now) const;
+    DetourOdometryCheck ClassifyDetourOdometry(const nav_msgs::Odometry& sample,
+                                              const ros::Time& received,
+                                              const ros::Time& now) const;
     bool DetourOdometryIsValid(const ros::Time& now) const;
     bool ValidateDetourOdometry(const ros::Time& now, bool control_tick = false);
     void FinishDetourReturn();

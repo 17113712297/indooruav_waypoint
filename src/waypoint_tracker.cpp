@@ -699,7 +699,7 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
     }
     // Old arrivals do not replace an accepted pose or advance the control tick counter.
     if (ProductionStage() && state_==State::RUNNING &&
-        ClassifyDetourOdometry(*msg,received_at,received_at)==DetourOdometryHealth::Stale &&
+        ClassifyDetourOdometry(*msg,received_at,received_at).health==DetourOdometryHealth::Stale &&
         !detour_near_rejections_.Contains(msg->header.stamp) &&
         !detour_far_rejections_.Contains(msg->header.stamp)) return;
     memory_input_trusted_=trusted_event;
