@@ -1,4 +1,5 @@
 #include <ros/ros.h>
+#include <ros/callback_queue.h>
 #include <diagnostic_msgs/DiagnosticArray.h>
 #include <nav_msgs/Odometry.h>
 #include <std_srvs/Empty.h>
@@ -609,6 +610,39 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    t.latest_odometry_.pose.pose.position=point(0,0,z);t.RequestDetour(Request::TRACK);
    deliver(Result::BLOCKED);
  };
+ {
+   Request seen;
+   ros::CallbackQueue queue;
+   ros::NodeHandle listener;
+   listener.setCallbackQueue(&queue);
+   auto sub=listener.subscribe<Request>("/indooruav/avoidance/detour/request",1,
+       [&](const Request::ConstPtr& msg){seen=*msg;});
+   const auto until=ros::WallTime::now()+ros::WallDuration(2);
+   while (!sub.getNumPublishers()&&ros::WallTime::now()<until) ros::WallDuration(.01).sleep();
+   check(sub.getNumPublishers()>0,"private ROS fixture connected to the detour publisher");
+   begin_continuous(4);
+   const auto id=t.detour_request_.request_id;
+   geometry_msgs::Twist zero;
+   t.latest_odometry_.twist.twist.linear.x=.15;
+   for (int i=0;i<13;++i) {
+     tick(.1);t.DetourControl(ros::Time(clock),&zero);queue.callAvailable(ros::WallDuration(.02));
+   }
+   check(t.detour_stopping_&&!t.detour_have_result_&&zero.linear.z==0&&
+         seen.request_id==id&&seen.header.stamp==ros::Time(clock)&&seen.action==Request::PREPARE_ASCENT,
+         "long braking keeps observation active without requesting motion");
+   t.latest_odometry_.twist.twist.linear.x=0;
+   for (int i=0;i<3&&t.detour_stopping_;++i) {tick(.045);t.DetourControl(ros::Time(clock),&zero);queue.callAvailable(ros::WallDuration(.02));}
+   check(!t.detour_stopping_&&seen.action==Request::ASCEND&&seen.request_id==id&&
+         seen.not_before==seen.header.stamp,"measured stop starts a fresh ascent at the same request id");
+   Result before_stop;
+   before_stop.header.stamp=seen.header.stamp;
+   before_stop.source_stamp=seen.not_before-ros::Duration(.04);
+   before_stop.valid_until=seen.header.stamp+ros::Duration(.2);
+   before_stop.status=Result::ASCENT_CLEAR;
+   before_stop.goals={point(0,0,4),point(0,0,4.2)};
+   t.ApplyDetourResultLocked(before_stop,ros::Time(clock));
+   check(!t.detour_have_result_,"the previous lidar frame cannot authorize a post-stop climb");
+ }
  setup();t.cruise_progress_.Begin(2,4,{});t.current_index_=1;
  t.latest_odometry_.pose.pose.position=point(0,0,4);t.RequestDetour(Request::TRACK);
  const auto no_site_id=t.detour_request_.request_id;

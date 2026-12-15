@@ -215,11 +215,18 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
 void WaypointTracker::PublishDetourRequest(const ros::Time& now) {
     if (!detour_pending_||detour_human_)return;
     if (detour_stopping_) {
-        if (detour_return_ && detour_request_.action==Request::VERIFY) {
+        const bool ascent=!detour_return_ && (detour_request_.action==Request::ASCEND ||
+                                             detour_request_.level_ascent);
+        if (ascent || (detour_return_ && detour_request_.action==Request::VERIFY)) {
             // Preparation keeps the scoped identity, but grants no motion proof.
             auto prepare=detour_request_;
             prepare.header.stamp=now;prepare.header.frame_id=latest_odometry_.header.frame_id;
-            prepare.action=Request::PREPARE_RETREAT;
+            prepare.action=ascent ? Request::PREPARE_ASCENT : Request::PREPARE_RETREAT;
+            if (ascent) {
+                prepare.goals.clear();
+                prepare.handoff=false;
+                prepare.level_ascent=false;
+            }
             detour_request_publisher_.publish(prepare);
         }
         return;
@@ -284,8 +291,8 @@ void WaypointTracker::AwaitDetourStop(const ros::Time& now) {
 void WaypointTracker::CompleteDetourStop(const ros::Time& now) {
     const auto& pose=latest_odometry_.pose.pose;
     // The first accepted scan must be newer than the measured, post-zero stop.
-    // No request was sent while slowing, so this request identity binds only
-    // the now-stationary pose and the new source-data barrier.
+    // Preparation sends no motion request. Only the measured stop binds
+    // the stationary anchor and the new source-data barrier.
     if (detour_request_.action==Request::PLAN) {
         detour_entry_=pose.position;
         detour_roof_z_=detour_entry_.z;
@@ -455,13 +462,10 @@ bool WaypointTracker::AscentClearanceShapeIsValid(const Result& r) const {
 
 void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& now) {
     const auto& q=detour_request_;
-    // A source scan delivered a fraction of a frame before not_before is still a
-    // usable observation; one lidar frame spans ~100 ms, so a strict comparison
-    // would wait for a stamp the next burst may already have passed. Only reject a
-    // source older than one frame, matching the spatial gate.
-    const double not_before_slack = 0.12;
+    // Match the detector's measured-stop barrier for ascent and level handoff.
+    const bool after_stop=q.action==Request::ASCEND||q.level_ascent;
     if (r.header.stamp.isZero()||r.header.stamp>now||
-        (r.source_stamp + ros::Duration(not_before_slack) < q.not_before)||
+        (after_stop ? r.source_stamp<=q.not_before : r.source_stamp+ros::Duration(.12)<q.not_before)||
         r.source_stamp>r.header.stamp||r.valid_until<=now||
         (now-r.source_stamp).toSec()>detour_source_age_ ||
         (now-r.header.stamp).toSec()>detour_source_age_ ||
@@ -876,7 +880,13 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         if (detour_human_ || request_id!=detour_request_.request_id) return true;
         ROS_DEBUG_STREAM("Handled deferred detour result for request " << request_id << " at " << now);
     }
-    if (detour_stopping_) {PublishDetourRequest(now);AwaitDetourStop(now);return true;}
+    if (detour_stopping_) {
+        // CompleteDetourStop publishes the motion request itself. Never send
+        // a preparation with the same stamp immediately before it.
+        AwaitDetourStop(now);
+        if (detour_stopping_) PublishDetourRequest(now);
+        return true;
+    }
     PublishDetourRequest(now);
     if (!detour_have_result_) {
         if ((now-detour_started_).toSec()>detour_reply_timeout_) DetourHumanPause("detour_reply_timeout");
