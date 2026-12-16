@@ -21,6 +21,9 @@
 
 namespace indooruav_waypoint {
 
+// C++14：static constexpr 成员被 std::min 以 const 引用 ODR 使用时需要类外定义。
+constexpr double WaypointTracker::kDetourOdometryTimeoutSeconds;
+
 namespace {
 
 // 将 deg 安全转换到 rad
