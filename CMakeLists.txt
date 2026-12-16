@@ -90,4 +90,10 @@ if(CATKIN_ENABLE_TESTING)
   add_test(NAME indooruav_detour_tracker
     COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/run_detour_tracker_test.py
       --binary $<TARGET_FILE:detour_tracker_test>)
+  # 纯离线时效判定测试：不启动 ROS、不启动仿真、不依赖 master。
+  add_executable(detour_transient_evidence_test test/detour_transient_evidence_test.cpp)
+  add_dependencies(detour_transient_evidence_test ${catkin_EXPORTED_TARGETS})
+  target_link_libraries(detour_transient_evidence_test ${catkin_LIBRARIES})
+  add_test(NAME indooruav_detour_transient_evidence
+    COMMAND $<TARGET_FILE:detour_transient_evidence_test>)
 endif()

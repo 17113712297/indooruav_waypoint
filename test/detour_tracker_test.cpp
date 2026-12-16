@@ -255,10 +255,29 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    control_without_pose(.01);expect_stale_track();
  }
 
- setup();deliver(Result::CLEAR);
- t.latest_odometry_stamp_=t.latest_odometry_.header.stamp=ros::Time(clock-.31);
- t.detour_result_.valid_until=ros::Time(clock);
- source_fault("an expired detour permit still stops on the first stale tick");
+setup();deliver(Result::CLEAR);
+tick(0);
+t.detour_result_.valid_until=ros::Time(clock);
+{
+  // 许可过期不再等同于任务失败：先零速守候并保留原许可，持续不恢复才人工暂停。
+  geometry_msgs::Twist wait_cmd;
+  check(t.DetourControl(ros::Time(clock),&wait_cmd)&&!t.detour_human_&&
+    wait_cmd.linear.x==0&&wait_cmd.linear.y==0&&wait_cmd.linear.z==0,
+    "an expired detour permit authorizes no motion and does not fail the mission");
+  check(t.detour_have_result_&&t.detour_result_.valid_until==ros::Time(clock)&&
+    !t.detour_evidence_lost_at_.isZero(),
+    "an expired permit is neither extended nor revoked during the safe wait");
+  int waited=0;
+  while(!t.detour_human_&&waited<80) {
+    clock+=.02;ros::Time::setNow(ros::Time(clock));tick(0);
+    wait_cmd={};
+    t.DetourControl(ros::Time(clock),&wait_cmd);
+    ++waited;
+  }
+  check(t.detour_human_&&waited*.02<=t.detour_reply_timeout_+.05,
+    "a permit that never recovers still pauses instead of waiting forever");
+  std::cout<<"PASS expired permit waits for revalidation instead of pausing\n";
+}
 
  const std::string stale_pause_param=
      "/indooruav_waypoint/waypoint_tracker/parameters/detour_pause_on_stale_odometry";
@@ -273,7 +292,14 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
    check(t.xy_vx_limiter_.GetVelocity()>0,"disabled stale pause preserves motion under a valid TRACK permit");
  }
  t.detour_result_.valid_until=ros::Time(clock);
- source_fault("disabled stale pause cannot extend a detour permit");
+ {
+   // 关闭陈旧暂停也不等于延长许可：过期许可只能零速守候。
+   geometry_msgs::Twist expired_cmd;
+   check(t.DetourControl(ros::Time(clock),&expired_cmd)&&!t.detour_human_&&
+     expired_cmd.linear.x==0&&expired_cmd.linear.y==0&&expired_cmd.linear.z==0&&
+     t.detour_result_.valid_until==ros::Time(clock),
+     "disabled stale pause cannot extend a detour permit");
+ }
  setup();deliver(Result::CLEAR);
  t.latest_odometry_stamp_=t.latest_odometry_.header.stamp=ros::Time(clock-.31);
  t.latest_odometry_.header.frame_id="other";
@@ -591,7 +617,14 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "reverse trace freezes only after physical stop and includes paused plus post-Return coast");
  // A missing heartbeat after prior motion never becomes implicit clearance.
  deliver(Result::CLEAR);tick(.25);cmd={};t.DetourControl(ros::Time(clock),&cmd);
- check(t.detour_human_&&cmd.linear.x==0&&cmd.linear.z==0,"expired retreat evidence stops and asks human");
+ check(!t.detour_human_&&cmd.linear.x==0&&cmd.linear.z==0&&t.detour_have_result_,
+   "expired retreat evidence authorizes no motion while it waits for a renewed permit");
+ for(int cycle=0;cycle<80&&!t.detour_human_;++cycle) {
+   clock+=.02;ros::Time::setNow(ros::Time(clock));tick(0);cmd={};
+   t.DetourControl(ros::Time(clock),&cmd);
+ }
+ check(t.detour_human_&&cmd.linear.x==0&&cmd.linear.z==0,
+   "a retreat that never regains evidence still stops and asks human");
  t.EnterPausedLocked();check(!t.detour_human_,"Core Pause acknowledges human-pause diagnostic latch");
  // Continuous ascent begins after a measured stop without a top proof.
  t.detour_scan_ascent_enabled_=true;
@@ -777,8 +810,8 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        "an obstacle cancels a running C correction");
  box_far_setup();tick(.23);
  held={};t.DetourControl(ros::Time(clock),&held);
- check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
-       "an expired TRACK permit cancels a running C correction");
+ check(!t.detour_human_&&t.detour_have_result_&&held.linear.x==0&&held.linear.y==0,
+       "an expired TRACK permit cancels a running C correction without failing the mission");
  box_far_setup();t.latest_odometry_.header.frame_id="wrong";
  held={};t.DetourControl(ros::Time(clock),&held);
  check(t.detour_human_&&held.linear.x==0&&held.linear.y==0,
@@ -797,8 +830,8 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  check(t.detour_human_&&!t.detour_have_result_&&t.detour_request_.action==Request::TRACK,
        "real route blockage stops a fixed approach instead of starting ascent at B");
  begin_approach();tick(.60);held={};t.DetourControl(ros::Time(clock),&held);
- check(t.detour_human_&&!t.detour_have_result_&&held.linear.x==0,
-       "expired TRACK permission still stops a fixed approach");
+ check(!t.detour_human_&&t.detour_have_result_&&held.linear.x==0,
+       "expired TRACK permission still stops a fixed approach without failing the mission");
  begin_approach();t.latest_odometry_.header.frame_id="wrong";
  held={};t.DetourControl(ros::Time(clock),&held);
  check(t.detour_human_&&!t.detour_have_result_&&held.linear.x==0,
@@ -1062,8 +1095,8 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  begin_continuous(4);
  deliver(Result::ASCENT_CLEAR,0,{point(0,0,4),point(0,0,5)});
  tick(.21);stream={};t.DetourControl(ros::Time(clock),&stream);
- check(t.detour_human_&&!t.detour_have_result_&&stream.linear.z==0,
-       "expired vertical observation never renews ascent");
+ check(!t.detour_human_&&t.detour_have_result_&&stream.linear.z==0,
+       "expired vertical observation never renews ascent and authorizes no motion");
 
  begin_continuous(4.999);
  deliver(Result::BLOCKED);

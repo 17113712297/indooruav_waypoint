@@ -1,4 +1,5 @@
 #include "indooruav_waypoint/waypoint_tracker.hpp"
+#include "indooruav_waypoint/detour_evidence.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -149,6 +150,7 @@ void WaypointTracker::ResetDetour() {
     detour_pending_=detour_have_result_=detour_human_=detour_return_=false;
     detour_branch_=detour_rejoined_=detour_stopping_=detour_return_collecting_=false;
     detour_stop_samples_=0;detour_stop_stamp_=ros::Time();detour_source_high_=ros::Time();
+    detour_evidence_lost_at_=ros::Time();
     detour_odometry_stale_ticks_=0;
     detour_request_={};detour_result_={};detour_lift_complete_=false;
     detour_departure_selected_=detour_departure_correcting_=detour_departure_settling_=false;
@@ -902,13 +904,41 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         return true;
     }
     PublishDetourRequest(now);
-    if (!detour_have_result_) {
-        if ((now-detour_started_).toSec()>detour_reply_timeout_) DetourHumanPause("detour_reply_timeout");
+    DetourEvidenceInput evidence;
+    evidence.have_permit=detour_have_result_;
+    evidence.now_ns=now.toNSec();
+    evidence.not_before_ns=detour_request_.not_before.toNSec();
+    evidence.valid_until_ns=detour_result_.valid_until.toNSec();
+    evidence.source_stamp_ns=detour_result_.source_stamp.toNSec();
+    evidence.source_age_limit_s=detour_source_age_;
+    const char* evidence_cause=nullptr;
+    if (ClassifyDetourEvidence(evidence,&evidence_cause)!=DetourEvidence::Usable) {
+        // 瞬时缺证据：本轮不输出任何运动，许可保持原状绝不续期。数据恢复后照常走
+        // ApplyDetourResultLocked 的完整几何与位姿复校验；持续超时才转人工暂停。
+        *command={};
+        ResetLimiters();
+        last_control_time_=ros::Time();
+        if (detour_evidence_lost_at_.isZero()) {
+            detour_evidence_lost_at_=now;
+            ROS_WARN_STREAM("[WaypointTracker] Detour evidence wait reason="<<evidence_cause
+                <<" stage="<<RouteStageName(cruise_progress_.stage())
+                <<" request_id="<<detour_request_.request_id
+                <<" action="<<static_cast<unsigned>(detour_request_.action)
+                <<" permit_source="<<detour_result_.source_stamp
+                <<" permit_valid_until="<<detour_result_.valid_until
+                <<" odom_source="<<latest_odometry_.header.stamp
+                <<" odom_source_age_s="<<(now-latest_odometry_.header.stamp).toSec()
+                <<" wait_limit_s="<<detour_reply_timeout_);
+        }
+        if ((now-detour_evidence_lost_at_).toSec()>detour_reply_timeout_)
+            DetourHumanPause(detour_have_result_?"detour_evidence_expired":"detour_reply_timeout",
+                evidence_cause);
         return true;
     }
-    if (now<detour_request_.not_before||now>=detour_result_.valid_until||
-        (now-detour_result_.source_stamp).toSec()>detour_source_age_) {
-        DetourHumanPause("detour_evidence_expired");return true;
+    if (!detour_evidence_lost_at_.isZero()) {
+        ROS_INFO_STREAM("[WaypointTracker] Detour evidence resumed after "
+            <<(now-detour_evidence_lost_at_).toSec()<<" s");
+        detour_evidence_lost_at_=ros::Time();
     }
     if (detour_request_.action==Request::ASCEND) {
         ControlContinuousAscent(now,command);return true;

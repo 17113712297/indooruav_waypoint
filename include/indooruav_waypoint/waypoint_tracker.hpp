@@ -301,6 +301,8 @@ private:
     double detour_cap_ = 0.0, detour_roof_z_ = 0.0, detour_lift_z_ = 0.0;
     bool detour_lift_complete_ = false;
     ros::Time detour_started_, detour_stop_started_, detour_stop_stamp_;
+    // 瞬时缺证据的起始时刻。非零表示正在零速守候，用于区分「短暂等待」与「持续故障」。
+    ros::Time detour_evidence_lost_at_;
     geometry_msgs::Pose detour_stop_pose_;
     bool detour_stopping_ = false, detour_return_collecting_ = false;
     ros::Time detour_source_high_;
