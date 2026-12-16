@@ -21,6 +21,62 @@ template<class Point> bool FinitePoint(const Point& p) {
 double Distance(const geometry_msgs::Point& a, const geometry_msgs::Point& b) {
     return std::hypot(std::hypot(a.x-b.x,a.y-b.y),a.z-b.z);
 }
+// 待处理结果被新结果替换前的兼容判定，按动作语义分别判断。
+// 只比较语义身份与时间戳顺序，不判新鲜度：新鲜度分别由接收侧 clock_wait_eligible
+// 与执行侧 ApplyDetourResultLocked 各判一次，避免接收与执行两套矛盾规则。
+enum class DetourDeferredUpdate { Ignore, Replace, Conflict };
+DetourDeferredUpdate ClassifyDeferredUpdate(const Request& request,const Result& incoming,
+                                            const Result& pending,const ros::Time& now,
+                                            double clock_gap_s,bool ascent_shape_valid,
+                                            bool lease_refresh_eligible) {
+    const bool same_evidence=incoming.header.stamp==pending.header.stamp&&
+        incoming.source_stamp==pending.source_stamp;
+    if (same_evidence) {
+        // 同一份证据：只有“内容完全一致且仅延长有效期”才算续期。同一份证据被改写
+        // 或续期后越过来源时效，都必须保留冲突保护。
+        const bool same_content=incoming.status==pending.status&&incoming.header==pending.header&&
+            incoming.rejoin_offset==pending.rejoin_offset&&incoming.reason==pending.reason&&
+            incoming.goals==pending.goals;
+        if (same_content&&incoming.valid_until>pending.valid_until&&lease_refresh_eligible)
+            return DetourDeferredUpdate::Replace;
+        return DetourDeferredUpdate::Conflict;
+    }
+    // 发布时间更早：重放或乱序，既不覆盖也不判为冲突。
+    if (incoming.header.stamp<pending.header.stamp) return DetourDeferredUpdate::Ignore;
+    // 发布时间相同但来源时间不同：同一发布时刻给出不一致的证据，保留冲突保护。
+    if (incoming.header.stamp==pending.header.stamp) return DetourDeferredUpdate::Conflict;
+    // 来源时间没有随发布时间推进，顺序矛盾。
+    if (incoming.source_stamp<=pending.source_stamp) return DetourDeferredUpdate::Conflict;
+    // 时间戳超前超过容差属于时钟异常，不是正常更新。
+    if (incoming.header.stamp.isZero()||(incoming.header.stamp-now).toSec()>clock_gap_s)
+        return DetourDeferredUpdate::Conflict;
+    if (incoming.status!=pending.status||incoming.header.frame_id!=pending.header.frame_id)
+        return DetourDeferredUpdate::Conflict;
+    switch (request.action) {
+    case Request::VERIFY:
+        // 水平验证的 CLEAR 只续期当前已绑定的水平路径，本身不携带几何。
+        return incoming.goals.empty()&&pending.goals.empty()&&
+            incoming.rejoin_offset==pending.rejoin_offset?
+            DetourDeferredUpdate::Replace:DetourDeferredUpdate::Conflict;
+    case Request::TRACK:
+    case Request::PLAN:
+        // 跟踪与规划的几何必须原样保持一致，任何变化都要重新核验。
+        return incoming.goals==pending.goals&&incoming.rejoin_offset==pending.rejoin_offset&&
+            incoming.reason==pending.reason?
+            DetourDeferredUpdate::Replace:DetourDeferredUpdate::Conflict;
+    case Request::ASCEND:
+        if (incoming.status==Result::ASCENT_CLEAR)
+            // 连续爬升的起升点与净空上限随实测推进而变，沿用原有的形态与上限校验。
+            return ascent_shape_valid?DetourDeferredUpdate::Replace:DetourDeferredUpdate::Conflict;
+        // 平飞交接的 PLAN_READY 几何必须一致。
+        return incoming.goals==pending.goals&&incoming.rejoin_offset==pending.rejoin_offset&&
+            incoming.reason==pending.reason?
+            DetourDeferredUpdate::Replace:DetourDeferredUpdate::Conflict;
+    default:
+        // PREPARE 类只观测不授权运动，其余情况交回冲突保护。
+        return DetourDeferredUpdate::Conflict;
+    }
+}
 }
 bool WaypointTracker::DetourRejections::Contains(const ros::Time& stamp) const {
     const auto range = std::lower_bound(ranges.begin(), ranges.end(), stamp,
@@ -422,35 +478,63 @@ void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event)
     if (deferred_detour_result_) {
         const auto& pending=*deferred_detour_result_;
         if (r==pending) return;
-        if (q.action==Request::ASCEND&&(r.status==Result::BLOCKED||r.status==Result::INVALID)) {
-            // A negative decision never waits behind a queued positive permit.
-            DetourHumanPause(r.reason.c_str());return;
+        // 障碍与无效结果优先：立即撤销待处理许可，交回各动作原有的安全停止与
+        // 状态转换逻辑处理，绝不等待。
+        if (r.status==Result::BLOCKED||r.status==Result::INVALID) {
+            deferred_detour_result_.reset();
+            ApplyDetourResultLocked(r,now);return;
         }
-        const bool positive=r.status==Result::CLEAR||r.status==Result::ASCENT_CLEAR||r.status==Result::PLAN_READY;
-        if (positive&&clock_wait_eligible&&r.valid_until>pending.valid_until&&
-            r.status==pending.status&&r.header==pending.header&&r.source_stamp==pending.source_stamp&&
-            r.rejoin_offset==pending.rejoin_offset&&r.reason==pending.reason&&r.goals==pending.goals) {
-            if (r.header.stamp>now && ros::SteadyTime::now()>=deferred_detour_deadline_) {
-                DetourHumanPause("sim_clock_catchup_timeout");return;
-            }
-            deferred_detour_result_=response;
-            return; // Replace only the expiry, keeping the original catch-up deadline.
+        const bool ascent_shape_valid=q.action==Request::ASCEND&&AscentClearanceShapeIsValid(r);
+        const auto verdict=ClassifyDeferredUpdate(q,r,pending,now,kSimClockGapSeconds,
+            ascent_shape_valid,clock_wait_eligible);
+        if (verdict==DetourDeferredUpdate::Conflict) {
+            const auto age=[&](const ros::Time& t) {
+                if (t.isZero()) return -1.;
+                return (static_cast<std::int64_t>(now.toNSec())-
+                        static_cast<std::int64_t>(t.toNSec()))*1e-9;
+            };
+            ROS_WARN_STREAM("DETOUR_RESULT_CONFLICT now="<<now<<" request_id="<<q.request_id
+                <<" action="<<static_cast<unsigned>(q.action)
+                <<" pending_status="<<static_cast<unsigned>(pending.status)
+                <<" pending_stamp="<<pending.header.stamp<<" pending_source="<<pending.source_stamp
+                <<" pending_valid_until="<<pending.valid_until
+                <<" pending_goals="<<pending.goals.size()<<" pending_rejoin="<<pending.rejoin_offset
+                <<" pending_reason="<<pending.reason
+                <<" incoming_status="<<static_cast<unsigned>(r.status)
+                <<" incoming_stamp="<<r.header.stamp<<" incoming_source="<<r.source_stamp
+                <<" incoming_valid_until="<<r.valid_until
+                <<" incoming_goals="<<r.goals.size()<<" incoming_rejoin="<<r.rejoin_offset
+                <<" incoming_reason="<<r.reason
+                <<" pending_age_s="<<age(pending.source_stamp)
+                <<" incoming_age_s="<<age(r.source_stamp)
+                <<" goals_equal="<<(r.goals==pending.goals)
+                <<" reason_equal="<<(r.reason==pending.reason)
+                <<" stamp_order="<<(r.header.stamp>pending.header.stamp?"newer":"not_newer")
+                <<" wait_remaining_s="<<(deferred_detour_deadline_-ros::SteadyTime::now()).toSec()
+                <<" ascent_shape_valid="<<ascent_shape_valid);
+            DetourHumanPause("conflicting_result_while_waiting_for_sim_clock");return;
         }
-        if (q.action==Request::ASCEND&&pending.status==Result::ASCENT_CLEAR&&r.status==Result::ASCENT_CLEAR&&
-            r.header.frame_id==pending.header.frame_id&&AscentClearanceShapeIsValid(r)) {
-            if (r.header.stamp<=pending.header.stamp&&r.source_stamp<pending.source_stamp) return;
-            if (clock_wait_eligible&&r.source_stamp==pending.source_stamp&&r.goals==pending.goals&&
-                r.reason==pending.reason)
-                return; // Same evidence, no lease renewal.
-            if (clock_wait_eligible&&r.header.stamp>pending.header.stamp&&r.source_stamp>pending.source_stamp) {
-                if (r.header.stamp>now && ros::SteadyTime::now()>=deferred_detour_deadline_) {
-                    DetourHumanPause("sim_clock_catchup_timeout");return;
-                }
-                deferred_detour_result_=response;
-                return; // Keep the original catch-up deadline and zero motion.
-            }
+        // 重复、重放、乱序：不覆盖、不延长、也不判为冲突。
+        if (verdict==DetourDeferredUpdate::Ignore) return;
+        // 新结果仍在未来且已经越过首次挂起时的稳态截止：不得借更新延长等待。
+        if (r.header.stamp>now&&ros::SteadyTime::now()>=deferred_detour_deadline_) {
+            DetourHumanPause("sim_clock_catchup_timeout");return;
         }
-        DetourHumanPause("conflicting_result_while_waiting_for_sim_clock");return;
+        // 语义兼容且顺序前进，仍要求新结果自身可用：已过期的结果不得覆盖待处理结果。
+        if (r.valid_until<=now) return;
+        deferred_detour_result_=response;
+        ROS_INFO_STREAM_THROTTLE(.5,"DETOUR_RESULT_DEFERRED_UPDATED request_id="<<q.request_id
+            <<" action="<<static_cast<unsigned>(q.action)<<" incoming_stamp="<<r.header.stamp
+            <<" incoming_source="<<r.source_stamp<<" incoming_valid_until="<<r.valid_until
+            <<" wait_remaining_s="<<(deferred_detour_deadline_-ros::SteadyTime::now()).toSec());
+        // 新结果自身已到期：立刻按正常通道消费；仍在未来则继续占用同一等待槽，
+        // 截止时间保持首次挂起时的值，不随更新延长。
+        if (now>=r.header.stamp) {
+            auto ready=deferred_detour_result_;
+            deferred_detour_result_.reset();
+            ApplyDetourResultLocked(*ready,now);
+        }
+        return;
     }
     if (clock_wait_eligible&&r.header.stamp>now) {
         // ROS time reaches the timestamp before the result can authorize motion.

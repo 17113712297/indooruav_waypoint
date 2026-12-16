@@ -191,11 +191,11 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  send_clock_result(clock+.004,clock-.005,clock+.12,t.task_id_,"/forward_detour",Result::CLEAR);
  check(t.detour_human_&&!t.deferred_detour_result_,
        "a result still ahead of ROS time past the steady deadline remains a catch-up timeout");
- clock=base+1.20;ros::Time::setNow(ros::Time(clock));setup();tick(.02);clock_reply(.003);
- clock=base+1.222;ros::Time::setNow(ros::Time(clock));
- send_clock_result(clock+.003,clock-.005,base+1.2169,t.task_id_,"/forward_detour",Result::CLEAR);
+ clock=base+1.20;ros::Time::setNow(ros::Time(clock));setup();tick(.02);
+ // 唯一一份排队许可，授权窗口比发布时间戳更短，追上时钟时已经过期。
+ send_clock_result(clock+.001,clock-.005,clock+.002,t.task_id_,"/forward_detour",Result::CLEAR);
  t.deferred_detour_deadline_=ros::SteadyTime::now();
- clock=base+1.2231;ros::Time::setNow(ros::Time(clock));
+ clock=base+1.2221;ros::Time::setNow(ros::Time(clock));
  check(t.DetourControl(ros::Time(clock),&clock_cmd)&&t.detour_human_&&!t.detour_have_result_&&
        clock_cmd.linear.x==0&&clock_cmd.linear.y==0&&clock_cmd.linear.z==0,
        "a queued permit that expired before catch-up holds zero and pauses");
@@ -206,6 +206,168 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
        !t.detour_have_result_,"held obstacle result still starts PLAN after catch-up");
  setup();tick(.02);clock_reply(.003);t.EnterPausedLocked();tick(.004);
  check(!t.deferred_detour_result_&&!t.detour_have_result_,"operator pause cancels a queued result");
+ // ---- 绕行检测结果接收：重复、更新、乱序、重放、冲突 ----
+ {
+  const auto send=[](Tracker& tracker,double clock,double stamp,double source,double valid_until,
+                     unsigned status,const std::vector<geometry_msgs::Point>& goals,unsigned rejoin,
+                     const char* frame,long request_delta){
+    const auto q=tracker.detour_request_;
+    auto r=boost::make_shared<Result>();
+    r->task_id=q.task_id;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
+    r->path_version=q.path_version;r->request_id=q.request_id+request_delta;
+    r->segment_index=q.segment_index;r->stage=q.stage;
+    r->header.stamp=ros::Time(stamp);r->header.frame_id=frame;
+    r->source_stamp=ros::Time(source);r->valid_until=ros::Time(valid_until);
+    r->status=status;r->rejoin_offset=rejoin;r->goals=goals;
+    auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]="/forward_detour";
+    tracker.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
+  };
+  const std::vector<geometry_msgs::Point> none;
+  const auto deliver=[&](double stamp,double source,double valid_until,unsigned status,
+                         const std::vector<geometry_msgs::Point>& goals,unsigned rejoin=0,
+                         const char* frame="",long delta=0) {
+    send(t,clock,stamp,source,valid_until,status,goals,rejoin,frame,delta);
+  };
+
+  // VERIFY 连续两份正常 CLEAR：前者挂起，后者在其到期瞬间到达。
+  setup();tick(.02);t.detour_request_.action=Request::VERIFY;
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  check(t.deferred_detour_result_&&!t.detour_human_,"VERIFY CLEAR ahead of the clock is queued");
+  {
+    const auto held=t.deferred_detour_deadline_;
+    tick(.004);
+    const auto expiry=ros::Time(clock+.20);
+    deliver(clock+.002,clock-.002,expiry.toSec(),Result::CLEAR,none);
+    check(!t.detour_human_&&t.deferred_detour_result_&&
+          t.deferred_detour_result_->header.stamp==ros::Time(clock+.002)&&
+          t.deferred_detour_deadline_==held&&!t.detour_have_result_,
+          "a newer VERIFY CLEAR replaces the queued one and keeps the original wait");
+    tick(.003);
+    t.DetourControl(ros::Time(clock),&clock_cmd);
+    check(t.detour_have_result_&&!t.detour_human_&&t.detour_result_.valid_until==expiry,
+          "VERIFY catch-up applies the newest CLEAR once the clock reaches it");
+  }
+
+  // 待处理已到期、新结果自身也已到期：直接按正常通道消费，不判冲突。
+  setup();tick(.02);t.detour_request_.action=Request::VERIFY;
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  tick(.004);
+  deliver(clock-.0005,clock-.003,clock+.20,Result::CLEAR,none);
+  check(!t.deferred_detour_result_&&t.detour_have_result_&&!t.detour_human_,
+        "a due result supersedes a due queued one without a conflict");
+
+  // 完全重复：忽略，且不延长等待。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  {
+    const auto held=t.deferred_detour_deadline_;
+    deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+    check(t.deferred_detour_result_&&t.deferred_detour_deadline_==held&&!t.detour_human_,
+          "an exact duplicate is ignored and never extends the wait");
+  }
+
+  // 旧结果重放与乱序：既不覆盖也不判冲突。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  {
+    const auto held=t.deferred_detour_result_->header.stamp;
+    deliver(clock+.001,clock-.008,clock+.20,Result::CLEAR,none);
+    check(!t.detour_human_&&t.deferred_detour_result_&&
+          t.deferred_detour_result_->header.stamp==held,
+          "a replayed older result neither overwrites nor fails the mission");
+  }
+
+  // 等待期间收到障碍：立即撤销待处理许可，交回原有停止与状态转换。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  deliver(clock,clock-.004,clock+.20,Result::BLOCKED,none);
+  check(!t.deferred_detour_result_&&!t.detour_human_&&t.detour_request_.action==Request::PLAN,
+        "an obstacle revokes the queued permit and starts the ordinary stop transition");
+
+  // 等待期间收到无效结果：不得授权运动。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  deliver(clock,clock-.004,clock+.20,Result::INVALID,none);
+  check(!t.deferred_detour_result_&&t.detour_human_&&!t.detour_have_result_,
+        "an invalid result revokes the queued permit without authorizing motion");
+
+  // 其他请求的结果在身份校验处就被隔离，不进入冲突判定。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  {
+    const auto held=t.deferred_detour_result_->header.stamp;
+    deliver(clock+.005,clock-.001,clock+.20,Result::CLEAR,none,0,"",1);
+    check(!t.detour_human_&&t.deferred_detour_result_&&
+          t.deferred_detour_result_->header.stamp==held,
+          "a result for another request is isolated before any conflict logic");
+  }
+
+  // 新结果仍在未来且已越过原始稳态截止：不得借更新延长等待。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  t.deferred_detour_deadline_=ros::SteadyTime::now();
+  deliver(clock+.006,clock-.001,clock+.20,Result::CLEAR,none);
+  check(t.detour_human_&&!t.deferred_detour_result_,
+        "a wait that keeps slipping still trips the catch-up timeout");
+
+  // 连续更新不得无限延长等待截止。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  {
+    const auto held=t.deferred_detour_deadline_;
+    bool kept=!t.detour_human_;
+    for(int cycle=1;cycle<=20;++cycle) {
+      const double step=.0005*cycle;
+      deliver(clock+.003+step,clock-.005+step,clock+.20+step,Result::CLEAR,none);
+      kept=kept&&t.deferred_detour_deadline_==held&&!t.detour_human_;
+    }
+    check(kept,"repeated updates never extend the original catch-up deadline");
+  }
+
+  // 连续爬升：起升点与净空上限随实测推进而变，仍属同一请求的正常更新。
+  const std::vector<geometry_msgs::Point> column_low{point(0,0,1),point(0,0,2)};
+  const std::vector<geometry_msgs::Point> column_high{point(.05,0,1.2),point(.05,0,2.4)};
+  setup();tick(.02);t.detour_request_.action=Request::ASCEND;t.detour_cap_=5.;
+  deliver(clock+.003,clock-.005,clock+.20,Result::ASCENT_CLEAR,column_low);
+  check(t.deferred_detour_result_&&!t.detour_human_,"ASCENT_CLEAR ahead of the clock is queued");
+  {
+    const auto held=t.deferred_detour_deadline_;
+    deliver(clock+.005,clock-.004,clock+.20,Result::ASCENT_CLEAR,column_high);
+    check(!t.detour_human_&&t.deferred_detour_result_&&
+          t.deferred_detour_result_->goals.size()==2&&
+          t.deferred_detour_result_->goals.back().z==2.4&&
+          t.deferred_detour_deadline_==held,
+          "a climbing ASCENT_CLEAR updates its column while the wait is preserved");
+  }
+  setup();tick(.02);t.detour_request_.action=Request::ASCEND;t.detour_cap_=5.;
+  deliver(clock+.003,clock-.005,clock+.20,Result::ASCENT_CLEAR,column_low);
+  deliver(clock+.005,clock-.004,clock+.20,Result::ASCENT_CLEAR,
+          std::vector<geometry_msgs::Point>{point(0,0,1),point(0,0,6)});
+  check(t.detour_human_&&!t.deferred_detour_result_,
+        "an ASCENT_CLEAR beyond the certified cap stays a conflict");
+
+  // 已过期的新结果不得覆盖仍然有效的待处理许可。
+  setup();tick(.02);
+  deliver(clock+.003,clock-.005,clock+.20,Result::CLEAR,none);
+  {
+    const auto held=t.deferred_detour_result_->header.stamp;
+    deliver(clock+.005,clock-.004,clock-.010,Result::CLEAR,none);
+    check(!t.detour_human_&&t.deferred_detour_result_&&
+          t.deferred_detour_result_->header.stamp==held,
+          "an already expired result cannot replace a valid queued permit");
+  }
+
+  // 规划几何在同一次请求内发生变化：必须重新核验，保留冲突保护。
+  setup();tick(.02);t.detour_request_.action=Request::PLAN;
+  deliver(clock+.003,clock-.005,clock+.20,Result::PLAN_READY,
+          std::vector<geometry_msgs::Point>{point(0,0,1),point(.5,0,1)});
+  deliver(clock+.005,clock-.004,clock+.20,Result::PLAN_READY,
+          std::vector<geometry_msgs::Point>{point(0,0,1),point(.9,0,1)});
+  check(t.detour_human_&&!t.deferred_detour_result_,
+        "changed plan geometry must be re-verified instead of silently replaced");
+  std::cout<<"PASS detour result receive, update, replay and conflict policy\n";
+ }
+
  // Source validity must gate ordinary TRACK output, before any branch exists.
  geometry_msgs::Twist source_cmd;
  const auto source_fault=[&](const char* reason){
