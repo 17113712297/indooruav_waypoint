@@ -92,13 +92,14 @@ int main(int argc,char**argv){ros::init(argc,argv,"detour_tracker_test");try{
  const auto point=[](double x,double y,double z){geometry_msgs::Point p;p.x=x;p.y=y;p.z=z;return p;};
  const auto send_clock_result=[&](double stamp,double source,double valid_until,
                                    const std::string& task,const std::string& sender,std::uint8_t status,
-                                   const std::string& frame="",std::uint32_t rejoin_offset=0){
+                                   const std::string& frame="",std::uint32_t rejoin_offset=0,
+                                   const std::string& reason={}){
    const auto q=t.detour_request_;
    auto r=boost::make_shared<Result>();
    r->task_id=task;r->run_revision=q.run_revision;r->route_revision=q.route_revision;
    r->path_version=q.path_version;r->request_id=q.request_id;r->segment_index=q.segment_index;r->stage=q.stage;
    r->header.stamp=ros::Time(stamp);r->header.frame_id=frame;r->source_stamp=ros::Time(source);
-   r->valid_until=ros::Time(valid_until);r->status=status;r->rejoin_offset=rejoin_offset;
+   r->valid_until=ros::Time(valid_until);r->status=status;r->rejoin_offset=rejoin_offset;r->reason=reason;
    auto headers=boost::make_shared<ros::M_string>();(*headers)["callerid"]=sender;
    t.DetourResult(ros::MessageEvent<Result const>(r,headers,ros::Time(clock)));
  };
@@ -1598,6 +1599,15 @@ t.detour_result_.valid_until=ros::Time(clock);
  tick(.025);t.latest_odometry_.pose.pose.position.x=.245;
  check(zero_xyz(command_at(clock))&&t.detour_human_,"the hard boundary also holds while waiting for clearance");
  std::cout<<"PASS shared cruise XY limits, proportional return, and configurable ascent pause distance\n";
+ begin_continuous(4.0);
+ check(t.detour_stopping_&&t.detour_request_.action==Request::ASCEND,
+       "capacity test starts while the tracker sends PREPARE_ASCENT");
+ const std::string capacity_fault="detour_map_map_capacity_exceeded";
+ send_clock_result(clock,clock-.3,clock,t.task_id_,"/wrong_detector",Result::INVALID,"",0,capacity_fault);
+ check(!t.detour_human_,"reject capacity fault from an unauthorized publisher");
+ send_clock_result(clock,clock-.3,clock,t.task_id_,"/forward_detour",Result::INVALID,"",0,capacity_fault);
+ check(t.detour_human_&&!t.detour_have_result_&&zero_xyz(command_at(clock)),
+       "a matching capacity fault without a lease stops during PREPARE_ASCENT");
  std::cout<<"PASS production detour actual Tracker checks="<<checks<<"\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

@@ -460,13 +460,21 @@ void WaypointTracker::DetourHumanPause(const char* reason, const char* detail, c
 }
 void WaypointTracker::DetourResult(const ros::MessageEvent<Result const>& event) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!ProductionStage() || !detour_pending_ || detour_human_ || detour_stopping_ || state_!=State::RUNNING) return;
+    if (!ProductionStage() || !detour_pending_ || detour_human_ || state_!=State::RUNNING) return;
     const auto response=event.getMessage();
     const auto& r=*response;const auto& q=detour_request_;
     const auto headers=event.getConnectionHeaderPtr();
     if (!headers || headers->find("callerid")==headers->end() || headers->at("callerid")!="/forward_detour") return;
     if (r.task_id!=q.task_id||r.run_revision!=q.run_revision||r.route_revision!=q.route_revision||
         r.path_version!=q.path_version||r.request_id!=q.request_id||r.segment_index!=q.segment_index||r.stage!=q.stage) return;
+    // A matching capacity fault must stop even while PREPARE_ASCENT is braking.
+    // It carries no motion lease and cannot extend or replace one.
+    if (r.status==Result::INVALID&&r.reason=="detour_map_map_capacity_exceeded") {
+        deferred_detour_result_.reset();
+        DetourHumanPause(r.reason.c_str(),nullptr,&r);
+        return;
+    }
+    if (detour_stopping_) return;
     const auto now=ros::Time::now();
     constexpr double kSimClockGapSeconds=.02;
     const bool clock_wait_eligible=ros::Time::isSimTime()&&!now.isZero()&&now>=detour_ros_time_high_&&
