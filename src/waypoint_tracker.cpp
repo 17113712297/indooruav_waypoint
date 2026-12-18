@@ -1040,6 +1040,8 @@ bool WaypointTracker::StartServiceCallback(
                         global_pitch_override_, false);
         nh_.param<double>("/indooruav_waypoint/waypoint_tracker/global_pitch_deg",
                           global_pitch_deg_, -45.0);
+        ROS_INFO("[WaypointTracker] global gimbal pitch config: override=%d pitch=%.2f",
+                 global_pitch_override_ ? 1 : 0, global_pitch_deg_);
     }
 
     if (!CheckCruiseRequest(id, options, &diagnostic)) {
@@ -1299,6 +1301,7 @@ void WaypointTracker::EnterFinishedLocked() {
     state_ = State::FINISHED;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
+    ResetGlobalPitchConfig();
     yaw_limiter_.SetLimits(config_.yaw_limits);  // 恢复默认 yaw 限幅
     ResetLimiters();
     last_control_time_ = ros::Time();
@@ -1394,11 +1397,25 @@ void WaypointTracker::EnterReturnFinishedLocked() {
     state_ = State::RETURN_FINISHED;
     phase_ = Phase::PHASE_ROTATE;
     reverse_ = false;
+    ResetGlobalPitchConfig();
     yaw_limiter_.SetLimits(config_.yaw_limits);  // 对准阶段若改过限幅，这里恢复
     ResetLimiters();
     last_control_time_ = ros::Time();
     ROS_INFO("[WaypointTracker] Return finished at first waypoint. Holding position, "
              "waiting for upper layer to switch to Land.");
+}
+
+void WaypointTracker::ResetGlobalPitchConfig() {
+    // 本次巡航结束：清除参数服务器上的全局云台配置，避免残留到下一次任务。
+    // 下一次巡航若遥控器未重新下发 0x78，则按各航点自身记录的 gimbal_pitch 执行。
+    if (!global_pitch_override_ && std::fabs(global_pitch_deg_ - (-45.0)) < 1e-6) {
+        return;
+    }
+    global_pitch_override_ = false;
+    global_pitch_deg_ = -45.0;
+    nh_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_override", false);
+    nh_.setParam("/indooruav_waypoint/waypoint_tracker/global_pitch_deg", -45.0);
+    ROS_INFO("[WaypointTracker] global gimbal pitch config cleared after mission end");
 }
 
 const char* WaypointTracker::StateName() const {
@@ -1519,6 +1536,11 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
             handling_stop = true;
             publish_stop_zero = !protected_owned_;
             RequestProtectedHoldLocked();
+            // 停点动作期间保持绕行请求心跳：否则检测端因请求过期停止发布
+            // 有效观测，Core 的绕行监视器会在 1.2s 后误判证据过期并暂停整条航线。
+            if (ProductionRoute() && detour_pending_ && !detour_stopping_ &&
+                !detour_human_ && !detour_request_.task_id.empty())
+                PublishDetourRequest(now);
             if (state_ == State::RUNNING &&
                 (stop_action_done_ || (now - stop_action_started_).toSec() >= 3.5)) {
                 if (!stop_action_done_) ROS_WARN("[WaypointTracker] stop action %u timed out", stop_action_sequence_);
@@ -1834,8 +1856,20 @@ void WaypointTracker::RunControlStep(const ros::Time& now) {
                                     stop_action_done_ = false;
                                     stop_action_started_ = now;
                                     ++stop_action_sequence_;
+                                    // 每次到站时重新读取全局云台参数：遥控器在巡航途中切换
+                                    // “使用全局云台角度”时无需重新开始任务即可生效
+                                    nh_.param<bool>("/indooruav_waypoint/waypoint_tracker/global_pitch_override",
+                                                    global_pitch_override_, global_pitch_override_);
+                                    nh_.param<double>("/indooruav_waypoint/waypoint_tracker/global_pitch_deg",
+                                                      global_pitch_deg_, global_pitch_deg_);
                                     const bool valid = global_pitch_override_ || target.has_gimbal_pitch;
                                     const double pitch = global_pitch_override_ ? global_pitch_deg_ : target.gimbal_pitch;
+                                    ROS_INFO("[WaypointTracker] stop action #%u: stop=%u index=%zu has_pitch=%u pitch=%.3f "
+                                             "(global_override=%d)",
+                                             static_cast<unsigned>(stop_action_sequence_),
+                                             static_cast<unsigned>(target.stop_number), old_index,
+                                             valid ? 1u : 0u, pitch,
+                                             global_pitch_override_ ? 1 : 0);
                                     char request[128];
                                     std::snprintf(request, sizeof(request), "%u,%u,%zu,%u,%.3f",
                                                   stop_action_sequence_, static_cast<unsigned>(target.stop_number), old_index,

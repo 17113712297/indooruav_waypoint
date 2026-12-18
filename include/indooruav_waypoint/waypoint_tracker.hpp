@@ -360,6 +360,8 @@ private:
     bool EnterReturnAlignLocked();
     void ResumeReturnAlignLocked();
     void EnterReturnFinishedLocked();
+    // 任务结束：清除本次巡航由遥控器 0x78 下发的全局云台配置并复位内存值
+    void ResetGlobalPitchConfig();
     const char* StateName() const;
 
 

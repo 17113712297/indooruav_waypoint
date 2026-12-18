@@ -8,9 +8,11 @@ indooruav_waypoint:
   # ============================================================
   waypoint_tracker:
     forward_detour_enabled: true 
-    # 遥控器在起飞前覆盖；未收到配置时按航点角度执行。
-    global_pitch_override: false
-    global_pitch_deg: -45.0
+    # 注意：global_pitch_override / global_pitch_deg 是“本次巡航”的运行时参数，
+    # 由遥控器 0x78 指令经 indooruav_controller 写入参数服务器，禁止写在本 YAML 中。
+    # 否则每次 roslaunch 加载 config.yaml 都会把它们覆盖回默认值 false / -45.0，
+    # 导致遥控器开启“使用全局云台角度”不生效。未收到 0x78 时节点内默认
+    # false / -45.0，即按各航点自身记录的 gimbal_pitch 抓拍。
 
     # ----- 话题 -----
     topics:
@@ -48,7 +50,7 @@ indooruav_waypoint:
     # ----- 航点文件路径 -----
     # 相对路径会以 waypoints_package_name 为根解析；绝对路径直接使用
     waypoints_package_name: indooruav_waypoint
-    waypoints_file_path: waypoints/823waypoints.yaml
+    waypoints_file_path: waypoints/1085.yaml
 
     # Read-only route/pose observation; independent of all stage modes, default inactive.
     publish_memory_route: false
@@ -184,7 +186,7 @@ indooruav_waypoint:
     # ----- 航点保存路径 -----
     # 相对路径会以 waypoints_package_name 为根解析；绝对路径直接使用
     waypoints_package_name: indooruav_waypoint
-    waypoints_file_path: waypoints/waypoints.yaml
+    waypoints_file_path: waypoints/1085.yaml
 
     # ----- 录制器基本参数 -----
     parameters:
