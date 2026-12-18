@@ -119,6 +119,25 @@ void WaypointTracker::SetupDetour() {
     nh_.param("/forward_detour/sim_ascent_xy_correction",detour_ascent_xy_correction_enabled_,false);
     if (motion_output_) detour_enabled_=false; // The injected executor retains its own authority.
     if (!detour_enabled_) return;
+    // 启动顺序保护：HTTP 巡检会并行拉起避障节点与 Tracker。Tracker 在构造阶段
+    // 一次性读取避障模式与爬升制动预算参数，必须等避障节点完成参数加载后再读取，
+    // 否则会读到默认的 off/-1，导致 detour_stages_ 全为 false、绕行永远不生效。
+    const auto detour_params_ready = [&]() {
+        return nh_.hasParam("/forward_obstacle_pause/forward_pause_modes/climb") &&
+               nh_.hasParam("/forward_obstacle_pause/forward_pause_modes/roof_cruise") &&
+               nh_.hasParam("/forward_detour/detour_ascent_braking_distance_m") &&
+               nh_.hasParam("/forward_detour/risk_latency_s");
+    };
+    if (!detour_params_ready()) {
+        ROS_WARN("[WaypointTracker] Detour parameters not loaded yet; waiting for avoidance node startup.");
+        const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(8.0);
+        while (ros::ok() && !detour_params_ready() && ros::WallTime::now() < deadline)
+            ros::WallDuration(0.05).sleep();
+        if (!detour_params_ready())
+            ROS_ERROR("[WaypointTracker] Detour parameters still unavailable after startup wait; detour remains disabled.");
+        else
+            ROS_INFO("[WaypointTracker] Detour parameters ready after startup wait.");
+    }
     ROS_INFO_STREAM("detour_pause_on_stale_odometry="
                     << (config_.detour_pause_on_stale_odometry ? "true" : "false"));
     config_.publish_memory_route=true;
