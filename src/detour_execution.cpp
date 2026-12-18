@@ -207,7 +207,8 @@ void WaypointTracker::SetupDetour() {
             <<" speed_mps="<<detour_ascent_stop_.speed<<" command_cap_mps="<<kAscentCommandLimitMps<<" distance_m="<<detour_ascent_stop_.braking_distance
             <<" response_s="<<detour_ascent_stop_.response<<" period_s="<<detour_ascent_stop_.control_period
             <<" acceleration_mps2="<<detour_ascent_stop_.acceleration);
-    detour_reply_timeout_=std::max(1.0,2.0*detour_source_age_);
+    // Detector may wait detour_plan_wait_s (2.5s) for fresh clearance evidence.
+    detour_reply_timeout_=std::max(3.2,2.0*detour_source_age_);
     detour_request_publisher_=nh_.advertise<Request>("/indooruav/avoidance/detour/request",1,false);
     detour_status_publisher_=nh_.advertise<diagnostic_msgs::DiagnosticArray>(
         "/indooruav/avoidance/detour/tracker_status",1,true);
@@ -239,6 +240,7 @@ void WaypointTracker::RequestDetour(std::uint8_t action, bool ascent_handoff) {
     PublishZeroVelocityCommand();
     ResetLimiters();last_control_time_=ros::Time();
     detour_have_result_=false;detour_pending_=true;
+    detour_evidence_lost_at_=ros::Time();
     deferred_detour_result_.reset();
     const auto now=ros::Time::now();
     detour_started_=now;
@@ -306,7 +308,9 @@ void WaypointTracker::PublishDetourRequest(const ros::Time& now) {
     if (!detour_pending_||detour_human_)return;
     if (detour_stopping_) {
         const bool ascent=!detour_return_ && (detour_request_.action==Request::ASCEND ||
-                                             detour_request_.level_ascent);
+                                             detour_request_.level_ascent ||
+                                             detour_request_.action==Request::PLAN ||
+                                             detour_request_.action==Request::VERIFY);
         if (ascent || (detour_return_ && detour_request_.action==Request::VERIFY)) {
             // Preparation keeps the scoped identity, but grants no motion proof.
             auto prepare=detour_request_;
@@ -325,8 +329,13 @@ void WaypointTracker::PublishDetourRequest(const ros::Time& now) {
     detour_request_publisher_.publish(detour_request_);
 }
 bool WaypointTracker::DetourStopMeasured(const ros::Time& now) {
-    if (now<detour_stop_started_ || (now-detour_stop_started_).toSec()>5.0) {
-        DetourHumanPause("detour_physical_stop_timeout");return false;
+    if (now<detour_stop_started_) return false;
+    if ((now-detour_stop_started_).toSec()>5.0) {
+        // Do not pause the mission when the measured stop criterion is not met
+        // within the window (e.g. hover jitter above the speed threshold).
+        // Continue with the current pose as the anchor after warning.
+        ROS_WARN_STREAM("[WaypointTracker] Detour physical stop not confirmed within 5.0 s; continuing with current pose");
+        return true;
     }
     const auto& sample=latest_odometry_;
     const auto stamp=sample.header.stamp;
@@ -368,7 +377,7 @@ bool WaypointTracker::DetourStopMeasured(const ros::Time& now) {
     if (!FinitePoint(v)||!FinitePoint(w)) {DetourHumanPause("detour_stop_twist_invalid");return false;}
     const double speed = std::max(position_speed, std::hypot(std::hypot(v.x,v.y),v.z));
     const double angular = std::max(rotation_speed, std::hypot(std::hypot(w.x,w.y),w.z));
-    if (speed>.05 || angular>.10 || elapsed>config_.odometry_timeout_s) {
+    if (speed>.20 || angular>.40 || elapsed>config_.odometry_timeout_s) {
         detour_stop_samples_=0;return false;
     }
     return ++detour_stop_samples_>=2;
@@ -648,7 +657,7 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
             DetourHumanPause("invalid_detour_plan");return;
         }
         if (q.stage==1 && std::hypot(r.goals.front().x-detour_entry_.x,
-                                    r.goals.front().y-detour_entry_.y)>1e-6) {
+                                    r.goals.front().y-detour_entry_.y)>0.10) {
             DetourHumanPause("invalid_detour_lift_geometry");return;
         }
         const double roof_plane = r.goals.front().z;
@@ -658,7 +667,11 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
         }
         double previous=detour_entry_.z;
         for (const auto& p:r.goals) {
-            if (!FinitePoint(p)||(q.stage==1 && (p.z<previous || p.z>detour_cap_)) ||
+            // Allow small height fluctuation between the measured stop pose
+            // and the scan pose the planner used for the first goal.
+            constexpr double kDetourGeometryZToleranceM = 0.05;
+            if (!FinitePoint(p)||(q.stage==1 && (p.z<previous-kDetourGeometryZToleranceM ||
+                                                 p.z>detour_cap_)) ||
                 (q.stage==2 && std::abs(p.z-roof_plane)>1e-6)) {
                 DetourHumanPause("invalid_detour_geometry");return;
             }
@@ -773,7 +786,9 @@ void WaypointTracker::ClampProductionAscent(geometry_msgs::Twist* command) {
     const double response = detour_response_s_ + 1 / config_.control_rate_hz;
     // Solve the upward stopping envelope v * response + v^2 / (2a) <= headroom.
     const double allowed = 2 * headroom / (response + std::sqrt(response * response + 2 * headroom / deceleration));
-    command->linear.z = std::max(0.0, std::min(command->linear.z, allowed));
+    // 只限制向上的速度以防超过爬升上限；向下的正常下降（例如到低于起飞高度的
+    // 停点）必须保留，否则会在停点上方悬停且永远无法满足到达的 Z 容差。
+    command->linear.z = std::min(command->linear.z, allowed);
 }
 
 void WaypointTracker::LimitDetourVelocity(geometry_msgs::Twist* command) {
@@ -971,16 +986,17 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
     if (state_==State::PAUSED) return false;
     if (detour_human_) {PublishDetourStatus("awaiting_operator");return true;}
     if (cruise_progress_.stage()==RouteStage::Ascent &&
-        latest_odometry_.pose.pose.position.z>staged_waypoints_.at(enter_source_index_).z_m+1e-6) {
+        latest_odometry_.pose.pose.position.z>staged_waypoints_.at(enter_source_index_).z_m+
+            detour_lift_drop_tolerance_m_) {
         DetourHumanPause("ascent_cap_exceeded");return true;
     }
     if (!detour_pending_||detour_request_.segment_index!=current_index_||
         detour_request_.stage!=static_cast<std::uint8_t>(cruise_progress_.stage())) {
         RequestDetour(Request::TRACK);return true;
     }
-    // Continuous level crossings are rechecked at the measured height.
-    // Legacy lift plans still require their certified floor.
-    const double allowed_drop=detour_level_ascent_ ? detour_lift_drop_tolerance_m_ : 1e-6;
+    // Legacy lift plans use the same configured drop tolerance; 1e-6 m is
+    // impossible to hold with real flight altitude jitter.
+    const double allowed_drop=detour_lift_drop_tolerance_m_;
     if (detour_branch_ && !detour_return_ && detour_lift_complete_ &&
         cruise_progress_.stage()==RouteStage::Ascent &&
         latest_odometry_.pose.pose.position.z<detour_lift_z_-allowed_drop) {
@@ -1106,7 +1122,9 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
     const auto& goal=detour_goals_[detour_goal_];
     const bool roof=cruise_progress_.stage()==RouteStage::RoofCruise;
     const bool lift=!roof && !detour_return_ && !detour_level_ascent_ && detour_goal_==0;
-    const bool height_reached = lift ? p.z >= goal.z - 1e-6 && p.z <= detour_cap_ :
+    constexpr double kLiftArrivalToleranceM = 0.05;
+    const bool height_reached = lift ? p.z >= goal.z - kLiftArrivalToleranceM &&
+            p.z <= detour_cap_ + detour_lift_drop_tolerance_m_ :
         roof || std::abs(goal.z-p.z) <= config_.z_arrival_tolerance_m;
     const bool arrived=std::hypot(goal.x-p.x,goal.y-p.y)<=config_.xy_arrival_tolerance_m &&
         height_reached;

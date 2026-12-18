@@ -431,7 +431,7 @@ t.detour_result_.valid_until=ros::Time(clock);
     !t.detour_evidence_lost_at_.isZero(),
     "an expired permit is neither extended nor revoked during the safe wait");
   int waited=0;
-  while(!t.detour_human_&&waited<80) {
+  while(!t.detour_human_&&waited<200) {
     clock+=.02;ros::Time::setNow(ros::Time(clock));tick(0);
     wait_cmd={};
     t.DetourControl(ros::Time(clock),&wait_cmd);

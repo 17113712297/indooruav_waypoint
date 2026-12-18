@@ -83,11 +83,46 @@ void WaypointTracker::SetTaskRouteLocked(const AvoidanceSettings& options) {
     mission_waypoints_.clear();
     if (ProductionRoute()) {
         auto legacy = waypoints_.begin();
+        mission_waypoints_.reserve(staged_waypoints_.size());
+        // 与旧航点加载一致：屏蔽停点 1m 半径内的非停穿越点。追踪器的穿越点到达
+        // 只按 XY 切换半径 0.3m 判断且忽略 Z，原始记录航线在起飞点附近和停点周边
+        // 的近重合穿越点会被逐个瞬间“到达”，表现为机体悬停但航点序号/目标前进，
+        // 并且每个点都重发 TRACK 等待许可。停点、阶段边界和首尾点始终保留。
+        constexpr double kStopShieldRadius = 1.0;
+        constexpr double kMinimumRouteSpacingM = 0.15;
         for (const auto& point : staged_waypoints_) {
             while (legacy != waypoints_.end() && legacy->source_index < point.source_index) ++legacy;
             const auto stage = point.source_index <= enter_source_index_ ? 0u :
                 point.source_index <= exit_source_index_ ? 1u : 2u;
-            if (stage < detour_stages_.size() && detour_stages_[stage]) mission_waypoints_.push_back(point);
+            if (stage < detour_stages_.size() && detour_stages_[stage]) {
+                const bool preserve = point.stop ||
+                    point.source_index == enter_source_index_ ||
+                    point.source_index == exit_source_index_ ||
+                    point.source_index == staged_waypoints_.front().source_index ||
+                    point.source_index == staged_waypoints_.back().source_index ||
+                    mission_waypoints_.empty();
+                bool keep = preserve;
+                if (!keep) {
+                    bool near_stop = false;
+                    for (const auto& stop : staged_waypoints_) {
+                        if (!stop.stop) continue;
+                        const double dx = point.x_m - stop.x_m;
+                        const double dy = point.y_m - stop.y_m;
+                        if (std::hypot(dx, dy) < kStopShieldRadius) {
+                            near_stop = true;
+                            break;
+                        }
+                    }
+                    if (!near_stop) {
+                        const auto& previous = mission_waypoints_.back();
+                        const double dx = point.x_m - previous.x_m;
+                        const double dy = point.y_m - previous.y_m;
+                        const double dz = point.z_m - previous.z_m;
+                        keep = std::sqrt(dx * dx + dy * dy + dz * dz) >= kMinimumRouteSpacingM;
+                    }
+                }
+                if (keep) mission_waypoints_.push_back(point);
+            }
             else if (legacy != waypoints_.end() && legacy->source_index == point.source_index)
                 mission_waypoints_.push_back(*legacy);
         }
