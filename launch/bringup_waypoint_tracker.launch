@@ -20,6 +20,9 @@
   <arg name="forward_detour_enabled" default="false"/>
   <arg name="detour_scan_ascent" default="false"/>
   <arg name="forward_pause_source_ros_clock" default="false"/>
+  <!-- 避障节点（livox_observation + forward_obstacle_pause）默认在本 launch 内启动；
+       经 bringup_waypoint_tracker.sh 启动且带避障配置时，改由 bringup_avoidance.sh 独立拉起并单独记日志，此处置 false。 -->
+  <arg name="launch_avoidance" default="true"/>
   <!-- Always reset this launch-owned switch: ROS parameters outlive roslaunch. -->
   <param name="/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled"
          value="$(eval arg('forward_obstacle_pause_config') != '')" type="bool"/>
@@ -29,17 +32,19 @@
   <param name="/indooruav_waypoint/waypoint_tracker/detour_scan_ascent"
          value="$(arg detour_scan_ascent)" type="bool"/>
   <group if="$(eval arg('forward_obstacle_pause_config') != '')">
-    <include if="$(arg http_patrol)" file="$(find indooruav_avoidance)/launch/livox_observation.launch">
-      <arg name="expected_sensor_frame" value="$(arg forward_pause_cloud_frame)"/>
-      <arg name="source_ros_clock" value="$(arg forward_pause_source_ros_clock)"/>
-      <arg name="required" value="false"/>
-    </include>
     <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true"/>
-    <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
-      <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
-      <arg name="detour_enabled" value="$(arg forward_detour_enabled)"/>
-      <arg name="required" value="$(eval not arg('http_patrol'))"/>
-    </include>
+    <group if="$(arg launch_avoidance)">
+      <include if="$(arg http_patrol)" file="$(find indooruav_avoidance)/launch/livox_observation.launch">
+        <arg name="expected_sensor_frame" value="$(arg forward_pause_cloud_frame)"/>
+        <arg name="source_ros_clock" value="$(arg forward_pause_source_ros_clock)"/>
+        <arg name="required" value="false"/>
+      </include>
+      <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
+        <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
+        <arg name="detour_enabled" value="$(arg forward_detour_enabled)"/>
+        <arg name="required" value="$(eval not arg('http_patrol'))"/>
+      </include>
+    </group>
   </group>
 
   <node pkg="indooruav_waypoint"
