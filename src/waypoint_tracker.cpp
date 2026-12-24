@@ -609,6 +609,10 @@ void WaypointTracker::SetupRosInterfaces() {
     status_publisher_ =
         nh_.advertise<std_msgs::String>(config_.status_topic, 5, false);
 
+    ui_obstacle_pub_ = nh_.advertise<std_msgs::UInt64MultiArray>("/indooruav/inspection/obstacle_notice", 1, false);
+    ui_obstacle_source_ = nh_.subscribe("/indooruav/inspection/hover_obstacle_source", 2,
+                                        &WaypointTracker::OnObstacleNoticeSource, this);
+    ui_obstacle_timer_ = nh_.createWallTimer(ros::WallDuration(1.0), &WaypointTracker::PublishObstacleNotice, this);
     avoidance_status_publisher_ = nh_.advertise<std_msgs::String>(
         "/indooruav_controller/waypoint_tracker/avoidance_status", 1, true);
     if(config_.publish_memory_route)memory_route_publisher_=nh_.advertise<indooruav_avoidance::RouteProgress>(
@@ -752,6 +756,46 @@ void WaypointTracker::IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& m
     }
     stale_zero_command_sent_ = false;
     PublishMemoryRouteLocked();
+}
+
+void WaypointTracker::OnObstacleNoticeSource(
+    const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event) {
+    if (event.getPublisherName() != "/forward_obstacle_pause") return;
+    auto report = event.getMessage();
+    if (!report || report->status.size()!=1) return;
+    const auto& d=report->status.front();
+    if (d.name!="indooruav_avoidance/forward_pause" || d.hardware_id!="/forward_obstacle_pause") return;
+    const auto at=report->header.stamp, now=ros::Time::now();
+    if(at.isZero() || at>now || (now-at).toSec()>2.) return;
+    std::map<std::string,std::string> f;
+    for(const auto& v:d.values) if(!f.emplace(v.key,v.value).second) return;
+    std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock); // never wait on the control loop
+    if(!lock || task_id_.empty() || f["task_id"]!=task_id_ || f["observation_valid"]!="true" ||
+       f["stage"]!=RouteStageName(cruise_progress_.stage()) || f["direction"]!=(reverse_?"return":"forward") ||
+       at<=ui_source_stamp_ || f["ui_obstacle_pause_run"]!=std::to_string(tracking_run_) ||
+       f["ui_obstacle_pause_source"].empty() || f["ui_obstacle_pause_source"]=="0") return;
+    ui_source_stamp_=at; ui_obstacle_.scope(task_id_);
+    if (f["paused"]=="true" && state_==State::PAUSED &&
+        (d.message=="forward_obstacle_while_paused" || d.message=="forward_obstacle_pause_accepted"))
+        ui_obstacle_.hover(ros::WallTime::now().toNSec()/1000000);
+    else if(d.message=="no_forward_hit_in_scan" && !f["ui_clear_scan_source"].empty() &&
+            f["ui_clear_scan_source"]!="0" && f["ui_clear_scan_source"]==f["source_stamp_ns"]) {
+        try { ui_obstacle_.clearHover(std::stoull(f["ui_clear_scan_source"])); }
+        catch(const std::exception&) { ui_obstacle_.clearHover(0); }
+    } else ui_obstacle_.clearHover(0);
+}
+
+void WaypointTracker::PublishObstacleNotice(const ros::WallTimerEvent&) {
+    std_msgs::UInt64MultiArray msg;
+    {
+        std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+        if(!lock) return;
+        ui_obstacle_.scope(task_id_);
+        if(!ui_obstacle_.event()) return; // no obstacle alert has ever been confirmed
+        const auto wall=ros::WallTime::now().toNSec()/1000000;
+        msg.data={1,ui_session_,++ui_sequence_,ui_obstacle_.event(),ui_obstacle_.state(wall),wall};
+    }
+    ui_obstacle_pub_.publish(msg);
 }
 
 void WaypointTracker::OnReturnCorridorStatus(
@@ -1261,6 +1305,8 @@ void WaypointTracker::EnterIdleLocked(bool preserve_core_task) {
 }
 
 void WaypointTracker::EnterRunningLocked() {
+    ui_obstacle_.scope(task_id_);
+    if (state_==State::PAUSED) ui_obstacle_.resumed();
     return_align_pending_ = false;
     return_align_target_yaw_ = 0.0;
     state_ = State::RUNNING;
@@ -1274,6 +1320,7 @@ void WaypointTracker::EnterRunningLocked() {
 }
 
 void WaypointTracker::EnterPausedLocked() {
+    const bool ui_confirmed_detour_fault=detour_human_; // capture before the existing reset
     if (ProductionRoute() && !reverse_) {
         if (detour_branch_ && !detour_return_) RecordDetourPosition(ros::Time::now());
         detour_have_result_ = false;
@@ -1285,6 +1332,7 @@ void WaypointTracker::EnterPausedLocked() {
         PublishDetourStatus("paused");
     }
     state_ = State::PAUSED;
+    ui_obstacle_.scope(task_id_); ui_obstacle_.paused(ui_confirmed_detour_fault,ros::WallTime::now().toNSec()/1000000);
     SuspendAvoidanceLocked();
     PublishCruiseStageLocked();
     // reverse_ 刻意不清零：暂停只是冻结，方向要留到 resume 时使用
@@ -1335,6 +1383,7 @@ void WaypointTracker::EnterReturningLocked() {
 }
 
 void WaypointTracker::ResumeReturningLocked() {
+    ui_obstacle_.scope(task_id_); if(state_==State::PAUSED) ui_obstacle_.resumed();
     state_ = State::RETURNING;
     phase_ = Phase::PHASE_ROTATE;
     ResetLimiters();

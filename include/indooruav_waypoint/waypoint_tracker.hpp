@@ -35,6 +35,8 @@
 #include <indooruav_avoidance/DetourResult.h>
 #include <ros/ros.h>
 #include <std_msgs/UInt32.h>
+#include <std_msgs/UInt64MultiArray.h>
+#include <indooruav_waypoint/obstacle_notice.hpp>
 #include <std_srvs/Empty.h>
 
 #include "indooruav_avoidance/framework.hpp"
@@ -182,6 +184,15 @@ private:
     // ROS 回调
     void OdometryCallback(const nav_msgs::Odometry::ConstPtr& msg);
     void OdometryEvent(const ros::MessageEvent<nav_msgs::Odometry const>& event);
+    // Display-only subscriptions/timer; no control output or command clients.
+    void OnObstacleNoticeSource(const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event);
+    void PublishObstacleNotice(const ros::WallTimerEvent&);
+    ros::Subscriber ui_obstacle_source_;
+    ros::Publisher ui_obstacle_pub_;
+    ros::WallTimer ui_obstacle_timer_;
+    ObstacleNotice ui_obstacle_;
+    std::uint64_t ui_session_ = ros::WallTime::now().toNSec(), ui_sequence_ = 0;
+    ros::Time ui_source_stamp_;
     void OnReturnCorridorStatus(const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event);
     void IngestOdometryLocked(const nav_msgs::Odometry::ConstPtr& msg,
                               bool trusted_event, const std::string& publisher,

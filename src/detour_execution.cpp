@@ -462,6 +462,7 @@ void WaypointTracker::DetourHumanPause(const char* reason, const char* detail, c
     deferred_detour_result_.reset();
     PublishZeroVelocityCommand();ResetLimiters();last_control_time_=ros::Time();
     PublishDetourStatus(reason);
+    if (first_running_pause) { ui_obstacle_.scope(task_id_); ui_obstacle_.failed(reason,ros::WallTime::now().toNSec()/1000000); }
     if (!first_running_pause) return;
 
     const auto now=ros::Time::now();
@@ -611,6 +612,8 @@ void WaypointTracker::ApplyDetourResultLocked(const Result& r, const ros::Time& 
         DetourHumanPause(r.reason.c_str(),nullptr,&r);return;
     }
     if (q.action==Request::TRACK && r.status==Result::BLOCKED) {
+        ui_obstacle_.scope(task_id_);
+        if (r.reason=="original_route_obstacle") ui_obstacle_.blocked();
         if (detour_departure_selected_||r.reason=="ascent_departure_unavailable") {
             DetourHumanPause(r.reason.c_str());return;
         }
@@ -1068,7 +1071,11 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
         detour_evidence_lost_at_=ros::Time();
     }
     if (detour_request_.action==Request::ASCEND) {
-        ControlContinuousAscent(now,command);return true;
+        ControlContinuousAscent(now,command);
+        if (!detour_human_ && command->linear.z>0) {
+            ui_obstacle_.scope(task_id_); ui_obstacle_.executing(ros::WallTime::now().toNSec()/1000000);
+        }
+        return true;
     }
     if (!detour_branch_) {
         if (detour_departure_selected_&&detour_request_.action==Request::TRACK&&
@@ -1120,6 +1127,9 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
     if (detour_goal_>=detour_goals_.size()) {DetourHumanPause("detour_goal_missing");return true;}
     const auto& p=latest_odometry_.pose.pose.position;
     const auto& goal=detour_goals_[detour_goal_];
+    if (!detour_return_) {
+        ui_obstacle_.scope(task_id_); ui_obstacle_.executing(ros::WallTime::now().toNSec()/1000000);
+    }
     const bool roof=cruise_progress_.stage()==RouteStage::RoofCruise;
     const bool lift=!roof && !detour_return_ && !detour_level_ascent_ && detour_goal_==0;
     constexpr double kLiftArrivalToleranceM = 0.05;
@@ -1142,6 +1152,7 @@ bool WaypointTracker::DetourControl(const ros::Time& now,geometry_msgs::Twist* c
             // arrival still owns photos and all boundary/stop side effects.
             current_index_=detour_rejoin_index_;
             detour_branch_=false;detour_rejoined_=true;detour_level_ascent_=false;
+        ui_obstacle_.scope(task_id_); ui_obstacle_.rejoined();
             detour_goals_.clear();detour_trace_.clear();
             phase_=Phase::PHASE_ROTATE;
             RequestDetour(Request::TRACK);return true;
