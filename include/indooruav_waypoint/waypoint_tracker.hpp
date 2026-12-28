@@ -421,6 +421,8 @@ private:
     ros::ServiceServer stop_service_;
     ros::ServiceServer return_service_;
     ros::Publisher status_publisher_;
+    ros::Publisher return_budget_publisher_;
+    std::uint64_t return_budget_sequence_ = 0;
     ros::Timer control_timer_;
     ros::Timer cruise_complete_timer_;
     ros::ServiceClient cruise_complete_client_;
