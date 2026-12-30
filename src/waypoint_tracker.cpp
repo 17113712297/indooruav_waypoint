@@ -2039,15 +2039,16 @@ void WaypointTracker::PublishStatus() {
             return point.stop;
         });
         reverse = reverse_;
-        // For an ordinary forward route only, the previous target is the
-        // first target of the existing reverse route. A detour/recovery or
-        // protected stage cannot be inferred here, so do not report a budget.
         budget_seq=++return_budget_sequence_;
         const bool forward_scope=!task_id_.empty() && !reverse_ &&
             (state_==State::RUNNING || state_==State::PAUSED || state_==State::FINISHED);
         if (forward_scope) {
             budget_task=task_id_; budget_run=tracking_run_; budget_route=route_revision_;
             budget_flags=1u | ((state_==State::PAUSED || state_==State::FINISHED) ? 8u : 0u);
+            // Bit 2 supplies display distances. Bit 4 independently preserves the
+            // original pose and route checks for a one-click return request.
+            budget=return_budget::stopDistances(route,current_index_);
+            if (budget.valid) budget_flags|=2u;
             const auto steady_now=indooruav_avoidance::Clock::now();
             const auto& source=latest_odometry_.header;
             const double tolerance=std::hypot(config_.xy_arrival_tolerance_m, config_.z_arrival_tolerance_m);
@@ -2058,11 +2059,11 @@ void WaypointTracker::PublishStatus() {
                 !source.stamp.isZero() && now>=source.stamp &&
                 (now-source.stamp).toSec()<=config_.odometry_timeout_s &&
                 !source.frame_id.empty() && !latest_odometry_.child_frame_id.empty();
-            if (fresh && !detour_branch_ && !detour_return_ &&
+            if (budget.valid && budget.total_m>0. && fresh && !detour_branch_ && !detour_return_ &&
                 !detour_odometry_rejected_ && !protected_owned_ && !task_avoidance_.any()) {
                 const auto& p=latest_odometry_.pose.pose.position;
-                budget=return_budget::observe(route,current_index_,p.x,p.y,p.z,tolerance);
-                if (budget.valid) budget_flags|=2u|4u;
+                const auto pose=return_budget::observe(route,current_index_,p.x,p.y,p.z,tolerance);
+                if (pose.valid && pose.progress_m>=1.) budget_flags|=4u;
             }
         }
         PublishCruiseStageLocked();
@@ -2077,10 +2078,10 @@ void WaypointTracker::PublishStatus() {
     msg.data = buf;
     status_publisher_.publish(msg);
     if (return_budget_publisher_) {
-        // Deltas rounded conservatively to millimetres; old protocol unchanged.
+        // Both displayed legs use the same millimetre value.
         const auto total_mm=budget.valid ? static_cast<std::uint64_t>(std::ceil(budget.total_m*1000.)) : 0u;
-        const auto done_mm=budget.valid ? static_cast<std::uint64_t>(std::floor(budget.progress_m*1000.)) : 0u;
-        const auto return_mm=budget.valid ? static_cast<std::uint64_t>(std::ceil(budget.return_m*1000.)) : 0u;
+        const auto done_mm=budget.valid ? static_cast<std::uint64_t>(std::ceil(budget.progress_m*1000.)) : 0u;
+        const auto return_mm=done_mm;
         std_msgs::String report;
         report.data="1|"+budget_task+"|"+std::to_string(budget_run)+"|"+std::to_string(budget_route)+"|"+
                     std::to_string(budget_seq)+"|"+std::to_string(budget_flags)+"|"+

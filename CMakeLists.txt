@@ -59,7 +59,10 @@ target_link_libraries(waypoint_recorder_node
 )
 add_dependencies(waypoint_recorder_node ${catkin_EXPORTED_TARGETS})
 
-install(TARGETS indooruav_cruise_route waypoint_tracker_node waypoint_recorder_node
+add_executable(rth_preview_distance src/rth_preview_distance.cpp)
+target_link_libraries(rth_preview_distance ${YAML_CPP_LIBRARIES})
+
+install(TARGETS indooruav_cruise_route waypoint_tracker_node waypoint_recorder_node rth_preview_distance
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
@@ -71,6 +74,7 @@ install(DIRECTORY include/${PROJECT_NAME}/
 
 catkin_install_python(PROGRAMS
   scripts/waypoint_record_button.py
+  scripts/rth_preview.py
   scripts/fake_route_odometry.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )

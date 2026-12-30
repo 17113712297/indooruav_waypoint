@@ -50,7 +50,7 @@ indooruav_waypoint:
     # ----- 航点文件路径 -----
     # 相对路径会以 waypoints_package_name 为根解析；绝对路径直接使用
     waypoints_package_name: indooruav_waypoint
-    waypoints_file_path: waypoints/1085.yaml
+    waypoints_file_path: waypoints/fangz1.yaml
 
     # Read-only route/pose observation; independent of all stage modes, default inactive.
     publish_memory_route: false

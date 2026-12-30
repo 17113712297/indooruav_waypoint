@@ -6,11 +6,34 @@
 
 namespace indooruav_waypoint { namespace return_budget {
 
-// Geometric observation only. The measured pose is projected onto the
-// current directed segment. This is route progress, NOT odometry arc length,
-// energy, or authorization to move. Off-route/unusable poses are unknown.
 struct Observation { bool valid=false; double total_m=0., progress_m=0., return_m=0.; };
 constexpr double kMaxRouteMeters = 1000000.;
+// Display only. Index is the current target in the unmodified active route.
+// While approaching a pass-through, count the full leg to the following stop.
+template<class Route>
+Observation stopDistances(const Route& route, std::size_t index) {
+    if (route.empty() || route.size()>4096 || index>route.size()) return {};
+    Observation out;
+    std::size_t previous=route.size();
+    for (std::size_t i=0;i<route.size();++i) {
+        const auto& b=route[i];
+        if (!b.stop) continue;
+        if (!std::isfinite(b.x_m) || !std::isfinite(b.y_m) || !std::isfinite(b.z_m)) return {};
+        if (previous<route.size()) {
+            const auto& a=route[previous];
+            out.total_m+=std::hypot(std::hypot(b.x_m-a.x_m,b.y_m-a.y_m),b.z_m-a.z_m);
+            if (!std::isfinite(out.total_m) || out.total_m>kMaxRouteMeters) return {};
+            if (previous<index) out.progress_m=out.total_m;
+        }
+        previous=i;
+    }
+    out.valid=previous<route.size();
+    out.return_m=out.progress_m;
+    return out;
+}
+
+// Original pose projection only qualifies an operator's one-click request.
+// Never use the stop-based distance as evidence of actual progress.
 template<class Route>
 Observation observe(const Route& route, std::size_t index,
                     double x, double y, double z, double tolerance) {
